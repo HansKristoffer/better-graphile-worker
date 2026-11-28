@@ -6,7 +6,7 @@ import {
 	type TaskSpec,
 	type WorkerUtils
 } from 'graphile-worker'
-import type { Pool } from 'pg'
+import type { Pool, QueryResultRow } from 'pg'
 import {
 	addIdempotentJobsSql,
 	addJobSql,
@@ -46,6 +46,14 @@ export type EnqueueAdapter = {
 		specs: readonly AddJobsJobSpec[],
 		jobKeyPreserveRunAt?: boolean
 	): Promise<readonly Job[]>
+	/**
+	 * Optional fast path returning only job ids in spec order, skipping returning full
+	 * job payloads over the wire when callers only need ids.
+	 */
+	addJobIds?(
+		specs: readonly AddJobsJobSpec[],
+		jobKeyPreserveRunAt?: boolean
+	): Promise<readonly string[]>
 	/**
 	 * Enqueue in spec order, honoring each spec's idempotency key. Required to enqueue with
 	 * `idempotencyKey`; adapters without it reject such jobs.
@@ -114,26 +122,24 @@ export function createWorkerClient(options: {
 	 * A batch that lost a key race has already inserted its other jobs, so it runs in a
 	 * transaction that rolls back before each rerun.
 	 */
-	async function addKeyedJobs(
+	async function addKeyedRows<TRow extends QueryResultRow>(
 		text: string,
 		values: SqlStatement['values'],
-		specs: readonly AddJobsJobSpec[]
-	): Promise<DbJob[]> {
+		count: number
+	): Promise<TRow[]> {
 		const client = await options.pgPool.connect()
 		try {
 			for (let run = 0; ; run++) {
 				await client.query('BEGIN')
-				let rows: DbJob[]
+				let rows: TRow[]
 				try {
-					rows = (await client.query<DbJob>(text, values)).rows
+					rows = (await client.query<TRow>(text, values)).rows
 				} catch (error) {
 					await client.query('ROLLBACK').catch(() => {})
 					throw error
 				}
-				if (rows.length === specs.length || run === JOB_KEY_RACE_RERUNS) {
-					await client.query(
-						rows.length === specs.length ? 'COMMIT' : 'ROLLBACK'
-					)
+				if (rows.length === count || run === JOB_KEY_RACE_RERUNS) {
+					await client.query(rows.length === count ? 'COMMIT' : 'ROLLBACK')
 					return rows
 				}
 				await client.query('ROLLBACK')
@@ -177,7 +183,7 @@ export function createWorkerClient(options: {
 				'jobs.*'
 			)
 			const rows = specs.some((spec) => spec.jobKey !== undefined)
-				? await addKeyedJobs(text, values, specs)
+				? await addKeyedRows<DbJob>(text, values, specs.length)
 				: (await options.pgPool.query<DbJob>(text, values)).rows
 			if (rows.length !== specs.length)
 				throw new EnqueueCountError(
@@ -189,6 +195,21 @@ export function createWorkerClient(options: {
 				...job,
 				task_identifier: specs[index]!.identifier
 			}))
+		},
+		async addJobIds(specs, jobKeyPreserveRunAt = false) {
+			if (!specs.length) return []
+			// Select only ids so batch enqueues do not stream payloads back over the wire.
+			const { text, values } = addJobsSql(schema, specs, jobKeyPreserveRunAt)
+			const rows = specs.some((spec) => spec.jobKey !== undefined)
+				? await addKeyedRows<{ id: string }>(text, values, specs.length)
+				: (await options.pgPool.query<{ id: string }>(text, values)).rows
+			if (rows.length !== specs.length)
+				throw new EnqueueCountError(
+					specs[0]!.identifier,
+					specs.length,
+					rows.length
+				)
+			return rows.map((row) => row.id)
 		},
 		async addIdempotentJobs(specs) {
 			if (!specs.length) return []

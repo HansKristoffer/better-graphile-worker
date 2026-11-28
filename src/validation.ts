@@ -1,4 +1,5 @@
 import { NonRetriableError } from './errors.js'
+import type { ZodParserSchema } from './queue.js'
 
 export type JsonPrimitive = string | number | boolean | null
 export type JsonValue =
@@ -27,45 +28,185 @@ export function assertInteger(
 		)
 }
 
+function validateJsonObject(input: object): boolean {
+	const isArray = Array.isArray(input)
+	if (!isArray) {
+		const proto = Object.getPrototypeOf(input)
+		if (proto !== Object.prototype && proto !== null)
+			throw new NonRetriableError(
+				'JSON values must use plain objects; encode dates and class instances explicitly'
+			)
+	}
+	if (Object.getOwnPropertySymbols(input).length > 0)
+		throw new NonRetriableError('JSON values cannot contain symbol properties')
+	return isArray
+}
+
 /** Reject values JSON would silently change or omit. Root undefined is encoded separately. */
 export function assertJsonValue(value: unknown, allowUndefined = false): void {
-	const ancestors = new Set<object>()
-	function visit(input: unknown, root: boolean): void {
-		if (input === undefined && root && allowUndefined) return
+	if (value === undefined && allowUndefined) return
+	if (value === null || typeof value === 'string' || typeof value === 'boolean')
+		return
+	if (typeof value === 'number') {
+		if (Number.isFinite(value)) return
+		throw new NonRetriableError(
+			'Value must contain only JSON-compatible values'
+		)
+	}
+	if (typeof value !== 'object')
+		throw new NonRetriableError(
+			'Value must contain only JSON-compatible values'
+		)
+
+	let ancestors: Set<object> | undefined
+	const root = value
+	function visit(input: unknown, depth: number): void {
 		if (
 			input === null ||
 			typeof input === 'string' ||
 			typeof input === 'boolean'
 		)
 			return
-		if (typeof input === 'number' && Number.isFinite(input)) return
-		if (typeof input !== 'object' || input === null)
+		if (typeof input === 'number') {
+			if (Number.isFinite(input)) return
 			throw new NonRetriableError(
 				'Value must contain only JSON-compatible values'
 			)
-		if (ancestors.has(input))
-			throw new NonRetriableError('JSON values cannot contain cycles')
-		if (
-			!Array.isArray(input) &&
-			Object.getPrototypeOf(input) !== Object.prototype &&
-			Object.getPrototypeOf(input) !== null
-		)
-			throw new NonRetriableError(
-				'JSON values must use plain objects; encode dates and class instances explicitly'
-			)
-		if (Object.getOwnPropertySymbols(input).length > 0)
-			throw new NonRetriableError(
-				'JSON values cannot contain symbol properties'
-			)
-		ancestors.add(input)
-		if (Array.isArray(input)) {
-			for (const item of input) visit(item, false)
-		} else {
-			for (const item of Object.values(input)) visit(item, false)
 		}
-		ancestors.delete(input)
+		if (typeof input !== 'object')
+			throw new NonRetriableError(
+				'Value must contain only JSON-compatible values'
+			)
+		if (depth > 0) {
+			if (input === root || ancestors?.has(input))
+				throw new NonRetriableError('JSON values cannot contain cycles')
+			ancestors ??= new Set<object>([root])
+			ancestors.add(input)
+		}
+		const isArray = validateJsonObject(input)
+		if (isArray) {
+			const list = input as readonly unknown[]
+			for (let i = 0; i < list.length; i++) visit(list[i], depth + 1)
+		} else {
+			const record = input as Record<string, unknown>
+			for (const key in record) {
+				if (Object.hasOwn(record, key)) visit(record[key], depth + 1)
+			}
+		}
+		if (depth > 0) ancestors?.delete(input)
 	}
-	visit(value, true)
+	visit(value, 0)
+}
+
+/**
+ * Validate and deep-clone a strict JSON value in one pass, matching
+ * `assertJsonValue` + `JSON.parse(JSON.stringify(value))` without serializing.
+ */
+export function cloneJsonValue(
+	value: unknown,
+	allowUndefined = false
+): unknown {
+	if (value === undefined) {
+		if (allowUndefined) return undefined
+		throw new NonRetriableError(
+			'Value must contain only JSON-compatible values'
+		)
+	}
+	if (value === null || typeof value === 'string' || typeof value === 'boolean')
+		return value
+	if (typeof value === 'number') {
+		if (Number.isFinite(value)) return value === 0 ? 0 : value
+		throw new NonRetriableError(
+			'Value must contain only JSON-compatible values'
+		)
+	}
+	if (typeof value !== 'object')
+		throw new NonRetriableError(
+			'Value must contain only JSON-compatible values'
+		)
+
+	let ancestors: Set<object> | undefined
+	const root = value
+	function clone(input: unknown, depth: number): unknown {
+		if (
+			input === null ||
+			typeof input === 'string' ||
+			typeof input === 'boolean'
+		)
+			return input
+		if (typeof input === 'number') {
+			if (Number.isFinite(input)) return input === 0 ? 0 : input
+			throw new NonRetriableError(
+				'Value must contain only JSON-compatible values'
+			)
+		}
+		if (typeof input !== 'object')
+			throw new NonRetriableError(
+				'Value must contain only JSON-compatible values'
+			)
+		if (depth > 0) {
+			if (input === root || ancestors?.has(input))
+				throw new NonRetriableError('JSON values cannot contain cycles')
+			ancestors ??= new Set<object>([root])
+			ancestors.add(input)
+		}
+		try {
+			const isArray = validateJsonObject(input)
+			if (isArray) {
+				const list = input as readonly unknown[]
+				const out = new Array<unknown>(list.length)
+				for (let i = 0; i < list.length; i++) out[i] = clone(list[i], depth + 1)
+				return out
+			}
+			const record = input as Record<string, unknown>
+			const out: Record<string, unknown> = {}
+			for (const key in record) {
+				if (!Object.hasOwn(record, key)) continue
+				const cloned = clone(record[key], depth + 1)
+				if (key === '__proto__')
+					Object.defineProperty(out, key, {
+						value: cloned,
+						enumerable: true,
+						writable: true,
+						configurable: true
+					})
+				else out[key] = cloned
+			}
+			return out
+		} finally {
+			if (depth > 0) ancestors?.delete(input)
+		}
+	}
+	return clone(value, 0)
+}
+
+export type SchemaParseResult = ReturnType<ZodParserSchema['safeParse']>
+
+const asyncSchemas = new WeakSet<ZodParserSchema>()
+
+/**
+ * Parse synchronously when the Zod schema has no async refinements/transforms, avoiding
+ * per-item Promise allocation; falls back to `safeParseAsync` and caches async schemas.
+ */
+export function safeParseSchema(
+	schema: ZodParserSchema,
+	data: unknown
+): SchemaParseResult | Promise<SchemaParseResult> {
+	if (asyncSchemas.has(schema) || typeof schema.safeParse !== 'function')
+		return schema.safeParseAsync(data)
+	try {
+		return schema.safeParse(data)
+	} catch (error) {
+		if (
+			error instanceof Error &&
+			(error.constructor?.name === '$ZodAsyncError' ||
+				error.name === '$ZodAsyncError')
+		) {
+			asyncSchemas.add(schema)
+			return schema.safeParseAsync(data)
+		}
+		throw error
+	}
 }
 
 const DURATION_UNITS = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }

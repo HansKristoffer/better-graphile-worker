@@ -4,7 +4,7 @@ import type { Pool } from 'pg'
 import {
 	CRON_INIT_SUFFIX,
 	getQueueType,
-	type QueueContract,
+	type AnyQueueContract,
 	isCronQueue,
 	resolveSerialQueueName,
 	type HandlerFreeQueueContract,
@@ -94,13 +94,14 @@ import type {
 	CronQueueName,
 	GetJobProgressFn,
 	JobsApi,
-	QueueName
+	QueueName,
+	TaskIdentifierName
 } from './types.js'
 import type { Duration, JobOptions, StopOptions } from './job-options.js'
 
 export type CompletedJobsOption = false | { maxPerQueue?: number }
 
-type BaseWorkerOptions<TQueues extends readonly QueueContract[]> = {
+type BaseWorkerOptions<TQueues extends readonly AnyQueueContract[]> = {
 	pgPool: Pool
 	queues: TQueues
 	schema?: string
@@ -175,20 +176,23 @@ type BaseWorkerOptions<TQueues extends readonly QueueContract[]> = {
 }
 
 /** How handlers are registered: inline `processFn`s or a contract handler registry. */
-export type QueueRegistration<TQueues extends readonly QueueContract[]> =
-	TQueues extends readonly RunnableQueue[]
+export type QueueRegistration<TQueues extends readonly AnyQueueContract[]> = [
+	TQueues[number]
+] extends [never]
+	? { queues: TQueues; handlers?: Record<never, never> }
+	: TQueues extends readonly RunnableQueue[]
 		? { queues: TQueues & NoInfer<InlineQueues<TQueues>>; handlers?: never }
 		: {
 				queues: TQueues & readonly HandlerFreeQueueContract[]
 				handlers: NoInfer<QueueHandlers<TQueues>>
 			}
 
-export type BetterWorkerOptions<TQueues extends readonly QueueContract[]> =
+export type BetterWorkerOptions<TQueues extends readonly AnyQueueContract[]> =
 	BaseWorkerOptions<TQueues> & QueueRegistration<TQueues>
 
 /** Options each runner of a worker pool sets for itself. */
 export type WorkerRunnerOptions = Pick<
-	BaseWorkerOptions<readonly QueueContract[]>,
+	BaseWorkerOptions<readonly AnyQueueContract[]>,
 	| 'concurrency'
 	| 'pollInterval'
 	| 'secondLookOnNotify'
@@ -197,13 +201,13 @@ export type WorkerRunnerOptions = Pick<
 >
 
 /** Worker options a pool shares across its runners; `prefetch` is a default runners override. */
-export type SharedWorkerOptions<TQueues extends readonly QueueContract[]> =
+export type SharedWorkerOptions<TQueues extends readonly AnyQueueContract[]> =
 	Omit<
 		BaseWorkerOptions<TQueues>,
 		Exclude<keyof WorkerRunnerOptions, 'prefetch'>
 	>
 
-export type BetterWorker<TQueues extends readonly QueueContract[]> = {
+export type BetterWorker<TQueues extends readonly AnyQueueContract[]> = {
 	readonly schema: string
 	readonly queues: TQueues
 	readonly createJob: CreateJobFn<TQueues>
@@ -242,7 +246,9 @@ export type BetterWorker<TQueues extends readonly QueueContract[]> = {
 	getCompletedJobs(): CompletedJob[]
 	getCompletedJobsStats(): CompletedJobStats
 	getJobStats(): Promise<WorkerJobStatsRow[]>
-	listJobs(options?: ListJobsOptions): Promise<ListedJob[]>
+	listJobs(
+		options?: ListJobsOptions<TaskIdentifierName<TQueues> | (string & {})>
+	): Promise<ListedJob[]>
 	getJob(id: string): Promise<JobState>
 	/** The live job with this `jobKey`, payload included; null when there is none. */
 	getJobByKey(key: string): Promise<ListedJob | null>
@@ -260,8 +266,8 @@ export type BetterWorker<TQueues extends readonly QueueContract[]> = {
 	deleteFailedJobs(olderThan: Duration): Promise<string[]>
 	/** Read a job's `ctx.progress` value; null once the job no longer exists. */
 	readonly getJobProgress: GetJobProgressFn<TQueues>
-	retryJobs(ids: string[]): Promise<string[]>
-	failJobs(ids: string[], reason?: string): Promise<string[]>
+	retryJobs(ids: readonly string[]): Promise<string[]>
+	failJobs(ids: readonly string[], reason?: string): Promise<string[]>
 	getQueueDefinitions(): QueueDefinition[]
 }
 
@@ -302,7 +308,7 @@ function selectProcessed(
 }
 
 export function createBetterWorker<
-	const TQueues extends readonly QueueContract[]
+	const TQueues extends readonly AnyQueueContract[]
 >(options: BetterWorkerOptions<TQueues>): BetterWorker<TQueues> {
 	return createWorker(options, resolveCompletedJobsStore(options.completedJobs))
 }
@@ -326,7 +332,7 @@ export function assertPoolSize(pgPool: Pool, runners: number): void {
  * counts too.
  */
 function warnPrefetchWithLanes(
-	queues: readonly QueueContract[],
+	queues: readonly AnyQueueContract[],
 	prefetch: number,
 	logger: JobLogger,
 	runner: string | undefined
@@ -352,13 +358,15 @@ function warnPrefetchWithLanes(
  * A worker pool's runners share one history, so any of them reports all its jobs, and
  * one maintenance loop.
  */
-export function createWorker<const TQueues extends readonly QueueContract[]>(
+export function createWorker<const TQueues extends readonly AnyQueueContract[]>(
 	options: BetterWorkerOptions<TQueues>,
 	completedJobs: CompletedJobsStore,
 	runnerName?: string,
 	maintenanceLoop: Maintenance = createMaintenance(),
 	/** A pool runner's queues; a single worker runs them all. */
-	processed?: readonly string[]
+	processed?: readonly string[],
+	/** Pool-shared table preparation cache so concurrent runners check/migrate once. */
+	tablesState: { prepared?: Promise<boolean> | undefined } = {}
 ): BetterWorker<TQueues> {
 	assertUniqueQueueNames(options.queues)
 	const registered = normalizeWorkerQueues(options.queues, options.handlers)
@@ -483,7 +491,7 @@ export function createWorker<const TQueues extends readonly QueueContract[]>(
 	 * every job. False when the role cannot and nothing asked for them explicitly: the
 	 * default must not break a locked-down role that upgraded without migrate().
 	 */
-	async function prepareTables() {
+	async function prepareTablesOnce(): Promise<boolean> {
 		if (await client.hasTables()) return true
 		try {
 			await client.migrate()
@@ -499,6 +507,19 @@ export function createWorker<const TQueues extends readonly QueueContract[]>(
 			})
 			return false
 		}
+	}
+	function prepareTables(): Promise<boolean> {
+		tablesState.prepared ??= prepareTablesOnce().then(
+			(ready) => {
+				if (!ready) tablesState.prepared = undefined
+				return ready
+			},
+			(error: unknown) => {
+				tablesState.prepared = undefined
+				throw error
+			}
+		)
+		return tablesState.prepared
 	}
 	const maintenanceOptions = {
 		pgPool: options.pgPool,
@@ -678,8 +699,8 @@ export function createWorker<const TQueues extends readonly QueueContract[]>(
 		getJobProgress: admin((queue: string, jobId: string) =>
 			queryJobProgress(client, schema, options.queues, queue, jobId)
 		) as GetJobProgressFn<TQueues>,
-		retryJobs: admin((ids: string[]) => client.retryJobs(ids)),
-		failJobs: admin(async (ids: string[], reason?: string) => {
+		retryJobs: admin((ids: readonly string[]) => client.retryJobs(ids)),
+		failJobs: admin(async (ids: readonly string[], reason?: string) => {
 			const failed = await client.withPgClient((pgClient) =>
 				permanentlyFailJobs(pgClient, schema, ids, reason)
 			)
@@ -702,5 +723,5 @@ export {
 	DEFAULT_POLL_INTERVAL
 }
 
-export type EnqueueableQueueName<TQueues extends readonly QueueContract[]> =
+export type EnqueueableQueueName<TQueues extends readonly AnyQueueContract[]> =
 	QueueName<TQueues>

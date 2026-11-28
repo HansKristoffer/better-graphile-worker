@@ -237,6 +237,8 @@ export function createMaintenance() {
 		| undefined
 	let held: Promise<PoolClient> | undefined
 	let options: MaintenanceOptions | undefined
+	// Serialize all work on the shared held client so concurrent heartbeats and multi-statement sweeps never interleave.
+	let clientQueue: Promise<unknown> = Promise.resolve()
 
 	/** Runners register at once, so they share one pending connect. */
 	function connection(pgPool: Pool): Promise<PoolClient> {
@@ -263,19 +265,26 @@ export function createMaintenance() {
 		client.release(error)
 	}
 	// Reconnect on the next pass after any failure rather than reusing a suspect client.
-	async function withConnection<T>(work: (client: PoolClient) => Promise<T>) {
-		const connecting = connection(options!.pgPool)
-		const client = await connecting
-		try {
-			return await work(client)
-		} catch (error) {
-			discard(
-				connecting,
-				client,
-				error instanceof Error ? error : new Error(String(error))
-			)
-			throw error
+	function withConnection<T>(
+		work: (client: PoolClient) => Promise<T>
+	): Promise<T> {
+		const run = async () => {
+			const connecting = connection(options!.pgPool)
+			const client = await connecting
+			try {
+				return await work(client)
+			} catch (error) {
+				discard(
+					connecting,
+					client,
+					error instanceof Error ? error : new Error(String(error))
+				)
+				throw error
+			}
 		}
+		const result = clientQueue.then(run, run)
+		clientQueue = result.catch(() => {})
+		return result
 	}
 	async function beat(workerIds: readonly string[]) {
 		const { recovery, logger, schema } = options!
@@ -326,10 +335,15 @@ RETURNING worker_id, xmax = 0 AS inserted`,
 		register(workerId: string, configure: MaintenanceOptions) {
 			options ??= configure
 			ids.add(workerId)
-			const ready = beat([workerId])
-			if (!loop) startLoop(ready)
+			let readyPromise: Promise<void> | undefined
+			readyPromise = beat([workerId]).finally(() => {
+				readyPromise = undefined
+			})
+			if (!loop) startLoop(readyPromise)
 			return {
-				ready,
+				get ready() {
+					return readyPromise
+				},
 				async stop() {
 					ids.delete(workerId)
 					beaten.delete(workerId)
@@ -340,6 +354,7 @@ RETURNING worker_id, xmax = 0 AS inserted`,
 					// A runner restarting meanwhile starts a new loop on the same connection.
 					loop = undefined
 					await current.pending
+					await clientQueue
 					if (!loop) {
 						const connecting = held
 						held = undefined

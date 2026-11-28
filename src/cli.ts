@@ -1,7 +1,7 @@
 import { compact } from './options.js'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
-import type { QueueContract } from './queue.js'
+import type { AnyQueueContract } from './queue.js'
 import type { BetterWorker } from './create-better-worker.js'
 import type { BetterWorkerPool } from './worker-pool.js'
 import type { Duration, JobOptions } from './job-options.js'
@@ -52,8 +52,11 @@ export type CliOptions = {
 	migrate?: boolean | undefined
 }
 
-export function createCli<T extends readonly QueueContract[]>(
-	worker: BetterWorker<T> | BetterWorkerPool<T>,
+export function createCli<
+	T extends readonly AnyQueueContract[],
+	TDefault extends string = never
+>(
+	worker: BetterWorker<T> | BetterWorkerPool<T, TDefault>,
 	options: CliOptions = {}
 ): (argv?: string[]) => Promise<void> {
 	return async (argv = process.argv.slice(2)) => {

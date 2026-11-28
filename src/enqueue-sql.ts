@@ -52,6 +52,9 @@ export function addJobSql(
 	}
 }
 
+const DEFAULT_ADD_JOBS_MAX_ATTEMPTS = 25
+const PRUNE_BATCH_LIMIT = 5000
+
 /**
  * One `add_jobs` call, returned in spec order. Graphile's join may reorder inserts, so
  * keyed rows are matched by key and unkeyed rows by content (payload text, run_at,
@@ -66,6 +69,112 @@ export function addJobsSql(
 ): SqlStatement {
 	assertDistinguishable(specs)
 	const quoted = quoteSchemaName(schema)
+	let allKeyed = specs.length > 0
+	let anyKeyed = false
+	let hasFlags = false
+	let uniformMeta = true
+	let firstRunAt: string | null | undefined
+	let firstMaxAttempts: number | undefined
+	let firstPriority: number | undefined
+
+	const serialized = new Array<Record<string, unknown>>(specs.length)
+	for (let i = 0; i < specs.length; i++) {
+		const spec = specs[i]!
+		const runAt = timestamp(spec.runAt)
+		const keyed = typeof spec.jobKey === 'string' && spec.jobKey.length > 0
+		if (keyed) anyKeyed = true
+		else {
+			allKeyed = false
+			if (spec.flags && spec.flags.length > 0) hasFlags = true
+			const maxAttempts = spec.maxAttempts ?? DEFAULT_ADD_JOBS_MAX_ATTEMPTS
+			const priority = spec.priority ?? 0
+			if (firstMaxAttempts === undefined) {
+				firstRunAt = runAt
+				firstMaxAttempts = maxAttempts
+				firstPriority = priority
+			} else if (
+				runAt !== firstRunAt ||
+				maxAttempts !== firstMaxAttempts ||
+				priority !== firstPriority
+			) {
+				uniformMeta = false
+			}
+		}
+		serialized[i] = {
+			identifier: spec.identifier,
+			payload: spec.payload,
+			queue_name: spec.queueName,
+			run_at: runAt ?? undefined,
+			max_attempts: spec.maxAttempts,
+			job_key: spec.jobKey,
+			priority: spec.priority,
+			flags: spec.flags
+		}
+	}
+
+	const values: SqlStatement['values'] = [
+		JSON.stringify(serialized),
+		jobKeyPreserveRunAt
+	]
+
+	if (allKeyed) {
+		return {
+			text: `WITH input AS (
+	SELECT json_populate_record(NULL::${quoted}.job_spec, item) AS spec, ord
+	FROM json_array_elements($1::json) WITH ORDINALITY AS t(item, ord)
+), jobs AS (
+	SELECT * FROM ${quoted}.add_jobs(ARRAY(SELECT spec FROM input ORDER BY ord), $2::boolean)
+)
+SELECT ${select} FROM input
+JOIN jobs ON jobs.key = (input.spec).job_key
+ORDER BY input.ord`,
+			values
+		}
+	}
+
+	const idOnly = select === ID_COLUMN
+	const finalSelect = idOnly ? 'added.id::text AS id' : select
+	const jobsJoin = idOnly ? '' : '\nJOIN jobs ON jobs.id = added.id'
+
+	if (!anyKeyed && uniformMeta && !hasFlags) {
+		return {
+			text: `WITH input AS (
+	SELECT json_populate_record(NULL::${quoted}.job_spec, item) AS spec, ord
+	FROM json_array_elements($1::json) WITH ORDINALITY AS t(item, ord)
+), jobs AS (
+	SELECT * FROM ${quoted}.add_jobs(ARRAY(SELECT spec FROM input ORDER BY ord), $2::boolean)
+), added AS (
+	SELECT id, row_number() OVER (PARTITION BY fp ORDER BY id) AS rn, fp
+	FROM (SELECT id, payload::text COLLATE "C" AS fp FROM jobs) AS rows
+), wanted AS (
+	SELECT ord, row_number() OVER (PARTITION BY fp ORDER BY ord) AS rn, fp
+	FROM (SELECT ord, coalesce((spec).payload, '{}'::json)::text COLLATE "C" AS fp FROM input) AS rows
+)
+SELECT ${finalSelect} FROM wanted
+JOIN added ON added.fp = wanted.fp AND added.rn = wanted.rn${jobsJoin}
+ORDER BY wanted.ord`,
+			values
+		}
+	}
+
+	const jobsFp =
+		uniformMeta && !hasFlags
+			? 'payload::text COLLATE "C"'
+			: hasFlags
+				? 'jsonb_build_array(run_at, max_attempts, priority, flags)::text || payload::text COLLATE "C"'
+				: 'jsonb_build_array(run_at, max_attempts, priority)::text || payload::text COLLATE "C"'
+	const inputFp =
+		uniformMeta && !hasFlags
+			? `coalesce((spec).payload, '{}'::json)::text COLLATE "C"`
+			: hasFlags
+				? `jsonb_build_array(
+			coalesce((spec).run_at, now()), coalesce((spec).max_attempts, ${DEFAULT_ADD_JOBS_MAX_ATTEMPTS}), coalesce((spec).priority, 0),
+			(SELECT jsonb_object_agg(flag, true) FROM unnest((spec).flags) AS flag)
+		)::text || coalesce((spec).payload, '{}'::json)::text COLLATE "C"`
+				: `jsonb_build_array(
+			coalesce((spec).run_at, now()), coalesce((spec).max_attempts, ${DEFAULT_ADD_JOBS_MAX_ATTEMPTS}), coalesce((spec).priority, 0)
+		)::text || coalesce((spec).payload, '{}'::json)::text COLLATE "C"`
+
 	return {
 		text: `WITH input AS (
 	SELECT json_populate_record(NULL::${quoted}.job_spec, item) AS spec, ord
@@ -76,38 +185,20 @@ export function addJobsSql(
 	-- One equality column lets PostgreSQL hash-join; keyed rows match by key.
 	SELECT id, coalesce('k' || key, 'c' || row_number() OVER (PARTITION BY key IS NULL, fp ORDER BY id) || fp) AS match
 	FROM (
-		SELECT id, key, jsonb_build_array(run_at, max_attempts, priority, flags)::text || payload::text COLLATE "C" AS fp
+		SELECT id, key, ${jobsFp} AS fp
 		FROM jobs
 	) AS rows
 ), wanted AS (
 	SELECT ord, coalesce('k' || key, 'c' || row_number() OVER (PARTITION BY key IS NULL, fp ORDER BY ord) || fp) AS match
 	FROM (
-		SELECT ord, (spec).job_key AS key, jsonb_build_array(
-			coalesce((spec).run_at, now()), coalesce((spec).max_attempts, 25), coalesce((spec).priority, 0),
-			(SELECT jsonb_object_agg(flag, true) FROM unnest((spec).flags) AS flag)
-		)::text || coalesce((spec).payload, '{}'::json)::text COLLATE "C" AS fp
+		SELECT ord, (spec).job_key AS key, ${inputFp} AS fp
 		FROM input
 	) AS rows
 )
-SELECT ${select} FROM wanted
-JOIN added ON added.match = wanted.match
-JOIN jobs ON jobs.id = added.id
+SELECT ${finalSelect} FROM wanted
+JOIN added ON added.match = wanted.match${jobsJoin}
 ORDER BY wanted.ord`,
-		values: [
-			JSON.stringify(
-				specs.map((spec) => ({
-					identifier: spec.identifier,
-					payload: spec.payload,
-					queue_name: spec.queueName,
-					run_at: timestamp(spec.runAt) ?? undefined,
-					max_attempts: spec.maxAttempts,
-					job_key: spec.jobKey,
-					priority: spec.priority,
-					flags: spec.flags
-				}))
-			),
-			jobKeyPreserveRunAt
-		]
+		values
 	}
 }
 
@@ -226,6 +317,25 @@ $fn$;`
 
 /** Unkeyed specs that match by content must also agree on task and lane. */
 function assertDistinguishable(specs: readonly AddJobsJobSpec[]): void {
+	let firstIdentifier: string | undefined
+	let firstQueueName: string | null | undefined
+	let mixedTarget = false
+	for (let i = 0; i < specs.length; i++) {
+		const spec = specs[i]!
+		if (spec.jobKey) continue
+		const queueName = spec.queueName ?? null
+		if (firstIdentifier === undefined) {
+			firstIdentifier = spec.identifier
+			firstQueueName = queueName
+		} else if (
+			spec.identifier !== firstIdentifier ||
+			queueName !== firstQueueName
+		) {
+			mixedTarget = true
+			break
+		}
+	}
+	if (!mixedTarget) return
 	const seen = new Map<string, string>()
 	for (const spec of specs) {
 		if (spec.jobKey) continue
@@ -250,10 +360,10 @@ export async function pruneIdempotencyKeys(
 	schema: string
 ): Promise<void> {
 	const table = `${quoteSchemaName(schema)}.${IDEMPOTENCY_KEYS_TABLE}`
-	// SKIP LOCKED keeps the sweep from waiting on producers claiming a key.
+	// SKIP LOCKED keeps the sweep from waiting on producers claiming a key; LIMIT bounds lock duration.
 	await client.query(
 		`DELETE FROM ${table} WHERE (queue, key) IN (
-	SELECT queue, key FROM ${table} WHERE expires_at <= now() FOR UPDATE SKIP LOCKED
+	SELECT queue, key FROM ${table} WHERE expires_at <= now() FOR UPDATE SKIP LOCKED LIMIT ${PRUNE_BATCH_LIMIT}
 )`
 	)
 }

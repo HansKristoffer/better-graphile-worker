@@ -1,8 +1,8 @@
 import { assertUniqueQueueNames } from './define-queues.js'
 import type {
+	AnyQueueContract,
 	JobContext,
 	InlineJobContext,
-	QueueContract,
 	QueueFailureHandler,
 	QueueHandlers
 } from './queue.js'
@@ -10,7 +10,7 @@ import { UnknownQueueError } from './errors.js'
 import { assertInteger, parseDuration } from './validation.js'
 
 /** Internal handler erasure; public APIs retain their registry-specific signatures. */
-export type NormalizedQueue = QueueContract & {
+export type NormalizedQueue = AnyQueueContract & {
 	processFn: (payload: unknown, ctx: JobContext) => unknown
 	initFn?: (ctx: JobContext) => Promise<readonly unknown[]> | readonly unknown[]
 	onPermanentFailure?: QueueFailureHandler<unknown> | undefined
@@ -28,7 +28,7 @@ export function retryDelayAfter(
 }
 
 /** Single erasure boundary for inline definitions and shared contracts. */
-export function normalizeWorkerQueues<T extends readonly QueueContract[]>(
+export function normalizeWorkerQueues<T extends readonly AnyQueueContract[]>(
 	queues: T,
 	handlers?: QueueHandlers<T>
 ): NormalizedQueue[] {
@@ -39,20 +39,20 @@ export function normalizeWorkerQueues<T extends readonly QueueContract[]>(
 		throw new TypeError(
 			'Use inline processFn definitions or a handlers registry, not both'
 		)
-	const registered = new Set<QueueContract>(queues)
+	const registered = new Set<AnyQueueContract>(queues)
 	const available = queues.map((queue) => queue.name)
+	function queueName(queue: AnyQueueContract): string {
+		if (!registered.has(queue))
+			throw new UnknownQueueError(queue.name, available)
+		return queue.name
+	}
 	function referenceContext(ctx: JobContext): InlineJobContext {
-		function name(queue: QueueContract): string {
-			if (!registered.has(queue))
-				throw new UnknownQueueError(queue.name, available)
-			return queue.name
-		}
 		return {
 			...ctx,
 			createJob: (queue, ...[data, options]) =>
-				ctx.createJob(name(queue), data, options),
+				ctx.createJob(queueName(queue), data, options),
 			createJobs: (queue, data, options) =>
-				ctx.createJobs(name(queue), data, options)
+				ctx.createJobs(queueName(queue), data, options)
 		}
 	}
 	return queues.map((queue) => {

@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'bun:test'
 import {
 	createCompletedJobsStore,
+	createNoopCompletedJobsStore,
 	type CompletedJob
 } from './completed-jobs-store.js'
 
@@ -49,6 +50,37 @@ describe('createCompletedJobsStore', () => {
 		expect(store.getStats()).toEqual({
 			a: { completed: 1, failed: 1 },
 			b: { completed: 1, failed: 0 }
+		})
+	})
+
+	test('ring buffer wrap-around preserves newest-first order and accurate stats', () => {
+		const store = createCompletedJobsStore(3)
+		expect(store.enabled).toBe(true)
+		expect(createNoopCompletedJobsStore().enabled).toBe(false)
+
+		const statuses: CompletedJob['status'][] = [
+			'failed',
+			'completed',
+			'failed',
+			'completed',
+			'completed',
+			'failed',
+			'completed'
+		]
+		for (let i = 0; i < statuses.length; i++) {
+			store.add(
+				job({
+					id: String(i + 1),
+					queue: 'ring',
+					status: statuses[i]!,
+					completedAt: `2026-01-01T00:00:0${i}.000Z`
+				})
+			)
+		}
+		// Last 3 added are ids 5 (completed), 6 (failed), 7 (completed).
+		expect(store.getAll().map((j) => j.id)).toEqual(['7', '6', '5'])
+		expect(store.getStats()).toEqual({
+			ring: { completed: 2, failed: 1 }
 		})
 	})
 })

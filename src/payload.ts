@@ -32,13 +32,10 @@ export type PayloadEnvelope<T = unknown> = EnvelopeMetadata &
 export function isPlainObject(
 	value: unknown
 ): value is Record<string, unknown> {
-	return (
-		typeof value === 'object' &&
-		value !== null &&
-		!Array.isArray(value) &&
-		(Object.getPrototypeOf(value) === Object.prototype ||
-			Object.getPrototypeOf(value) === null)
-	)
+	if (typeof value !== 'object' || value === null || Array.isArray(value))
+		return false
+	const proto = Object.getPrototypeOf(value)
+	return proto === Object.prototype || proto === null
 }
 export function isPayloadEnvelope(value: unknown): value is PayloadEnvelope {
 	return (
@@ -58,6 +55,55 @@ export function assertPayloadEnvelope(
 			'Unsupported job payload: expected a version-2 envelope. Drain old jobs before upgrading and enqueue through the worker/client APIs.'
 		)
 }
+/** Resolve a validated W3C traceparent once per enqueue or batch. */
+export function resolveValidTraceparent(
+	api: OtelApi | null = getOtel()
+): string | undefined {
+	if (!api) return undefined
+	try {
+		const traceparent = getActiveTraceparent(api)
+		return traceparent && parseTraceparent(traceparent)
+			? traceparent
+			: undefined
+	} catch {
+		/* Optional tracing cannot prevent enqueue. */
+		return undefined
+	}
+}
+/** Wrap a wire input in a version-2 envelope with an optional pre-validated traceparent. */
+export function wrapEnvelope<T>(
+	data: T,
+	traceparent?: string
+): PayloadEnvelope<T>
+export function wrapEnvelope(
+	data: unknown,
+	traceparent?: string
+): PayloadEnvelope {
+	if (data === undefined) {
+		return traceparent
+			? {
+					[BGW_ENVELOPE_KEY]: BGW_ENVELOPE_VERSION,
+					payload: null,
+					payloadUndefined: true as const,
+					[TRACEPARENT_KEY]: traceparent
+				}
+			: {
+					[BGW_ENVELOPE_KEY]: BGW_ENVELOPE_VERSION,
+					payload: null,
+					payloadUndefined: true as const
+				}
+	}
+	return traceparent
+		? {
+				[BGW_ENVELOPE_KEY]: BGW_ENVELOPE_VERSION,
+				payload: data,
+				[TRACEPARENT_KEY]: traceparent
+			}
+		: {
+				[BGW_ENVELOPE_KEY]: BGW_ENVELOPE_VERSION,
+				payload: data
+			}
+}
 /** Every job has the same envelope, with optional W3C trace metadata. */
 export function injectTraceContext<T>(
 	data: T,
@@ -67,26 +113,12 @@ export function injectTraceContext(
 	data: unknown,
 	api: OtelApi | null = getOtel()
 ): PayloadEnvelope {
-	const envelope: PayloadEnvelope = {
-		[BGW_ENVELOPE_KEY]: BGW_ENVELOPE_VERSION,
-		...(data === undefined
-			? { payload: null, payloadUndefined: true as const }
-			: { payload: data })
-	}
-	try {
-		const traceparent = getActiveTraceparent(api)
-		if (traceparent && parseTraceparent(traceparent))
-			envelope[TRACEPARENT_KEY] = traceparent
-	} catch {
-		/* Optional tracing cannot prevent enqueue. */
-	}
-	return envelope
+	return wrapEnvelope(data, resolveValidTraceparent(api))
 }
-export function extractProducerLink(payload: unknown): {
+export function extractProducerLinkFromEnvelope(payload: PayloadEnvelope): {
 	link: ProducerLink | null
 	cleanPayload: unknown
 } {
-	assertPayloadEnvelope(payload)
 	const parsed =
 		typeof payload.traceparent === 'string'
 			? parseTraceparent(payload.traceparent)
@@ -98,18 +130,27 @@ export function extractProducerLink(payload: unknown): {
 		cleanPayload: payload.payloadUndefined ? undefined : payload.payload
 	}
 }
-export function extractCronMeta(
-	payload: unknown
+export function extractProducerLink(payload: unknown): {
+	link: ProducerLink | null
+	cleanPayload: unknown
+} {
+	assertPayloadEnvelope(payload)
+	return extractProducerLinkFromEnvelope(payload)
+}
+export function extractCronMetaFromEnvelope(
+	payload: PayloadEnvelope
 ): { ts: Date; backfilled?: boolean } | undefined {
-	if (
-		!isPayloadEnvelope(payload) ||
-		!isPlainObject(payload._cron) ||
-		typeof payload._cron.ts !== 'string'
-	)
+	if (!isPlainObject(payload._cron) || typeof payload._cron.ts !== 'string')
 		return undefined
 	const ts = new Date(payload._cron.ts)
 	if (!Number.isFinite(ts.getTime())) return undefined
 	return payload._cron.backfilled === true ? { ts, backfilled: true } : { ts }
+}
+export function extractCronMeta(
+	payload: unknown
+): { ts: Date; backfilled?: boolean } | undefined {
+	if (!isPayloadEnvelope(payload)) return undefined
+	return extractCronMetaFromEnvelope(payload)
 }
 export function extractStepCache(payload: unknown): StepCache {
 	assertPayloadEnvelope(payload)

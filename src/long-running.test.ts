@@ -607,4 +607,95 @@ suite('long-running, per-tenant workloads', () => {
 		expect(await jobs('keyed')).toHaveLength(0)
 		await narrow.stop()
 	})
+
+	test('serial lane continuation unlocks immediately without stalling for pollInterval', async () => {
+		const serialContinue = defineQueue({
+			name: 'serialContinue',
+			inputSchema: z.object({ id: z.string() }),
+			serial: true
+		})
+		let runs = 0
+		const done = Promise.withResolvers<void>()
+		const laneWorker = createBetterWorker({
+			pgPool: pool,
+			schema,
+			queues: [serialContinue],
+			handlers: {
+				serialContinue: async (_p, ctx) => {
+					runs++
+					if (runs < 4) await ctx.continue()
+					else done.resolve()
+				}
+			},
+			concurrency: 2,
+			// A lane-lock stall would wait 60s and blow past the test timeout.
+			pollInterval: 60_000,
+			hooks: { createLogger: () => quiet }
+		})
+		await laneWorker.createJob('serialContinue', { id: 'fast' })
+		await laneWorker.start()
+		try {
+			await done.promise
+			expect(runs).toBe(4)
+		} finally {
+			await laneWorker.stop()
+		}
+	})
+
+	test('createJobs preserves exact order across keyed, uniform unkeyed, mixed and flagged batches', async () => {
+		const batchQueue = defineQueue({
+			name: 'batchOrder',
+			inputSchema: z.object({
+				i: z.number(),
+				key: z.string().optional(),
+				priority: z.number().optional(),
+				flags: z.array(z.string()).optional()
+			}),
+			deriveJobOptions: ({ key, priority, flags }) => ({
+				...(key ? { jobKey: key } : {}),
+				...(priority !== undefined ? { priority } : {}),
+				...(flags ? { flags } : {})
+			})
+		})
+		const batchWorker = createBetterWorker({
+			pgPool: pool,
+			schema,
+			queues: [batchQueue],
+			handlers: { batchOrder: () => {} },
+			hooks: { createLogger: () => quiet }
+		})
+		await pool.query(`DELETE FROM "${schema}"._private_jobs`)
+
+		// 1. All-keyed fast path
+		const keyedIds = await batchWorker.createJobs('batchOrder', [
+			{ i: 0, key: 'k-z' },
+			{ i: 1, key: 'k-a' },
+			{ i: 2, key: 'k-m' }
+		])
+		// 2. All-unkeyed uniform-meta fast path (including identical duplicate payloads)
+		const unkeyedIds = await batchWorker.createJobs('batchOrder', [
+			{ i: 10 },
+			{ i: 10 },
+			{ i: 11 }
+		])
+		// 3. Mixed keyed + unkeyed with non-uniform priorities & flags
+		const mixedIds = await batchWorker.createJobs('batchOrder', [
+			{ i: 20, key: 'mix-1', priority: 5 },
+			{ i: 21, priority: 1, flags: ['f1'] },
+			{ i: 22, priority: 2 }
+		])
+
+		const rows = await pool.query<{
+			id: string
+			payload: { payload: { i: number } }
+		}>(
+			`SELECT id::text, payload FROM "${schema}"._private_jobs WHERE id = ANY($1::bigint[])`,
+			[[...keyedIds, ...unkeyedIds, ...mixedIds]]
+		)
+		const byId = new Map(rows.rows.map((r) => [r.id, r.payload.payload.i]))
+		expect(keyedIds.map((id) => byId.get(id))).toEqual([0, 1, 2])
+		expect(unkeyedIds.map((id) => byId.get(id))).toEqual([10, 10, 11])
+		expect(mixedIds.map((id) => byId.get(id))).toEqual([20, 21, 22])
+		await pool.query(`DELETE FROM "${schema}"._private_jobs`)
+	})
 })

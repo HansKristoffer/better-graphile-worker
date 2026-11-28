@@ -109,15 +109,17 @@ export function getOtel(): OtelApi | null {
 
 export const OTEL_SAMPLED = 1
 
+const NOOP_SPAN: JobSpan = Object.freeze({
+	setAttribute() {},
+	setAttributes() {},
+	setStatus() {},
+	addEvent() {},
+	recordException() {},
+	end() {}
+})
+
 export function createNoopSpan(): JobSpan {
-	return {
-		setAttribute() {},
-		setAttributes() {},
-		setStatus() {},
-		addEvent() {},
-		recordException() {},
-		end() {}
-	}
+	return NOOP_SPAN
 }
 
 export function wrapOtelSpan(span: OtelSpan): JobSpan {
@@ -152,7 +154,7 @@ export type ProducerLink = {
 
 export type SpanKindName = 'internal' | 'consumer' | 'producer'
 
-export async function withActiveSpan<T>(
+export function withActiveSpan<T>(
 	tracerName: string,
 	spanName: string,
 	options: { kind: SpanKindName; links?: ProducerLink[] },
@@ -161,14 +163,22 @@ export async function withActiveSpan<T>(
 ): Promise<T> {
 	const otel = api
 	if (!otel) {
-		const span = createNoopSpan()
 		try {
-			return await fn(span)
-		} finally {
-			span.end()
+			return fn(NOOP_SPAN)
+		} catch (error) {
+			return Promise.reject(error)
 		}
 	}
+	return runActiveSpan(otel, tracerName, spanName, options, fn)
+}
 
+async function runActiveSpan<T>(
+	otel: OtelApi,
+	tracerName: string,
+	spanName: string,
+	options: { kind: SpanKindName; links?: ProducerLink[] },
+	fn: (span: JobSpan) => Promise<T>
+): Promise<T> {
 	let execution: Promise<T> | undefined
 	try {
 		return await otel.trace.getTracer(tracerName).startActiveSpan(
@@ -193,7 +203,7 @@ export async function withActiveSpan<T>(
 	} catch {
 		// Never invoke a handler again if an adapter throws after it started.
 		if (execution) return execution
-		return fn(createNoopSpan())
+		return fn(NOOP_SPAN)
 	}
 }
 
@@ -239,32 +249,36 @@ export function formatTraceparent(
 	return `00-${traceId}-${spanId}-${flags}`
 }
 
+const TRACEPARENT_RE = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/
+const ZERO_TRACE_ID = '00000000000000000000000000000000'
+const ZERO_SPAN_ID = '0000000000000000'
+const DEFAULT_STATUS_CODES = Object.freeze({ OK: 1, ERROR: 2 })
+
 export function parseTraceparent(traceparent: string): {
 	traceId: string
 	spanId: string
 	traceFlags: number
 } | null {
-	if (!/^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/.test(traceparent))
+	if (traceparent.length !== 55 || !TRACEPARENT_RE.test(traceparent))
 		return null
-	const [, traceId, spanId, flags] = traceparent.split('-')
-	if (
-		!traceId ||
-		!spanId ||
-		!flags ||
-		/^0+$/.test(traceId) ||
-		/^0+$/.test(spanId)
-	)
-		return null
-	return { traceId, spanId, traceFlags: Number.parseInt(flags, 16) }
+	const traceId = traceparent.slice(3, 35)
+	const spanId = traceparent.slice(36, 52)
+	if (traceId === ZERO_TRACE_ID || spanId === ZERO_SPAN_ID) return null
+	return {
+		traceId,
+		spanId,
+		traceFlags: Number.parseInt(traceparent.slice(53, 55), 16)
+	}
 }
 
 export function otelStatusCodes(api: OtelApi | null = getOtel()) {
+	if (!api) return DEFAULT_STATUS_CODES
 	try {
 		return {
-			OK: api?.SpanStatusCode.OK ?? 1,
-			ERROR: api?.SpanStatusCode.ERROR ?? 2
+			OK: api.SpanStatusCode.OK ?? 1,
+			ERROR: api.SpanStatusCode.ERROR ?? 2
 		}
 	} catch {
-		return { OK: 1, ERROR: 2 }
+		return DEFAULT_STATUS_CODES
 	}
 }

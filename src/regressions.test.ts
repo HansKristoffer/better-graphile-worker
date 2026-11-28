@@ -17,8 +17,10 @@ import { createNoopSpan, parseTraceparent, type OtelApi } from './otel.js'
 import { injectTraceContext, extractProducerLink } from './payload.js'
 import { buildTaskList, buildCronItems } from './worker.js'
 import { createNoopCompletedJobsStore } from './completed-jobs-store.js'
-import { StepPersistenceError } from './errors.js'
+import { NonRetriableError, StepPersistenceError } from './errors.js'
 import type { EnqueueAdapter } from './client.js'
+import { cloneJsonValue, safeParseSchema } from './validation.js'
+import type { ZodParserSchema } from './queue.js'
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} }
 function producer() {
@@ -370,4 +372,75 @@ test('traceparent rejects malformed IDs and retains unsampled flags', () => {
 	expect(injectTraceContext({}, api).traceparent).toBe(
 		`00-${ctx.traceId}-${ctx.spanId}-00`
 	)
+})
+
+describe('cloneJsonValue and safeParseSchema', () => {
+	test('clones strict JSON in one pass, normalizing -0 and preserving own __proto__', () => {
+		const source = JSON.parse('{"a":1,"nested":[1,2],"__proto__":{"x":true}}')
+		const cloned = cloneJsonValue(source) as Record<string, unknown>
+		expect(cloned).not.toBe(source)
+		expect(cloned.nested).not.toBe(source.nested)
+		expect(Object.getPrototypeOf(cloned)).toBe(Object.prototype)
+		expect(Object.hasOwn(cloned, '__proto__')).toBe(true)
+		expect(Object.getOwnPropertyDescriptor(cloned, '__proto__')?.value).toEqual(
+			{ x: true }
+		)
+
+		// -0 normalizes to +0 like JSON.parse(JSON.stringify(-0)).
+		expect(Object.is(cloneJsonValue(-0), 0)).toBe(true)
+		expect(Object.is((cloneJsonValue({ z: -0 }) as { z: number }).z, 0)).toBe(
+			true
+		)
+
+		// Root undefined is permitted only when allowUndefined is true.
+		expect(cloneJsonValue(undefined, true)).toBeUndefined()
+		expect(() => cloneJsonValue(undefined)).toThrow(NonRetriableError)
+		expect(() => cloneJsonValue({ a: undefined }, true)).toThrow(
+			NonRetriableError
+		)
+
+		// Non-JSON constructs are rejected.
+		const cyclic: Record<string, unknown> = {}
+		cyclic.self = cyclic
+		expect(() => cloneJsonValue(cyclic)).toThrow(NonRetriableError)
+		expect(() => cloneJsonValue({ [Symbol('k')]: 1 })).toThrow(
+			NonRetriableError
+		)
+		expect(() => cloneJsonValue(new Date())).toThrow(NonRetriableError)
+		expect(() => cloneJsonValue(Number.NaN)).toThrow(NonRetriableError)
+		const sparse = new Array(2)
+		sparse[1] = 1
+		expect(() => cloneJsonValue(sparse)).toThrow(NonRetriableError)
+	})
+
+	test('safeParseSchema runs sync schemas synchronously and caches async fallback', async () => {
+		const syncSchema = z.object({ n: z.number() }) as unknown as ZodParserSchema
+		const syncResult = safeParseSchema(syncSchema, { n: 42 })
+		expect(syncResult instanceof Promise).toBe(false)
+		expect(syncResult).toMatchObject({ success: true, data: { n: 42 } })
+
+		let syncCalls = 0
+		const asyncSchema = z
+			.string()
+			.refine(async (value) => value === 'ok') as unknown as ZodParserSchema
+		const wrapped: ZodParserSchema = {
+			_zod: asyncSchema._zod,
+			safeParse(data) {
+				syncCalls++
+				return asyncSchema.safeParse(data)
+			},
+			safeParseAsync: (data) => asyncSchema.safeParseAsync(data),
+			parseAsync: (data) => asyncSchema.parseAsync(data)
+		}
+		const first = safeParseSchema(wrapped, 'ok')
+		expect(first instanceof Promise).toBe(true)
+		expect(await first).toMatchObject({ success: true, data: 'ok' })
+		expect(syncCalls).toBe(1)
+
+		// Second call skips safeParse after caching wrapped as async.
+		const second = safeParseSchema(wrapped, 'bad')
+		expect(second instanceof Promise).toBe(true)
+		expect(await second).toMatchObject({ success: false })
+		expect(syncCalls).toBe(1)
+	})
 })

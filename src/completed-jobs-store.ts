@@ -23,43 +23,71 @@ export type CompletedJobStats = Record<
 const DEFAULT_MAX_JOBS_PER_QUEUE = 50
 
 export type CompletedJobsStore = {
+	/** When false, callers may skip constructing completed-job records altogether. */
+	readonly enabled?: boolean
 	add(job: CompletedJob): void
 	getAll(): CompletedJob[]
 	getStats(): CompletedJobStats
+}
+
+type QueueRing = {
+	buffer: (CompletedJob | undefined)[]
+	head: number
+	size: number
+	completed: number
+	failed: number
 }
 
 export function createCompletedJobsStore(
 	maxJobsPerQueue = DEFAULT_MAX_JOBS_PER_QUEUE
 ): CompletedJobsStore {
 	assertInteger(maxJobsPerQueue, 'maxPerQueue', 1)
-	const completedJobsMap = new Map<string, CompletedJob[]>()
+	const completedJobsMap = new Map<string, QueueRing>()
 
 	return {
+		enabled: true,
 		add(job) {
-			const queueJobs = completedJobsMap.get(job.queue) ?? []
-			queueJobs.unshift(job)
-			if (queueJobs.length > maxJobsPerQueue) {
-				queueJobs.pop()
+			let ring = completedJobsMap.get(job.queue)
+			if (!ring) {
+				ring = {
+					buffer: new Array<CompletedJob | undefined>(maxJobsPerQueue),
+					head: 0,
+					size: 0,
+					completed: 0,
+					failed: 0
+				}
+				completedJobsMap.set(job.queue, ring)
 			}
-			completedJobsMap.set(job.queue, queueJobs)
+			if (ring.size === maxJobsPerQueue) {
+				const evicted = ring.buffer[ring.head]
+				if (evicted?.status === 'completed') ring.completed--
+				else if (evicted?.status === 'failed') ring.failed--
+			} else {
+				ring.size++
+			}
+			ring.buffer[ring.head] = job
+			ring.head = (ring.head + 1) % maxJobsPerQueue
+			if (job.status === 'completed') ring.completed++
+			else if (job.status === 'failed') ring.failed++
 		},
 		getAll() {
 			const allJobs: CompletedJob[] = []
-			for (const jobs of completedJobsMap.values()) {
-				allJobs.push(...jobs)
+			for (const ring of completedJobsMap.values()) {
+				// Emit newest first within each queue, matching the previous unshift order.
+				for (let i = 0; i < ring.size; i++) {
+					const index = (ring.head - 1 - i + maxJobsPerQueue) % maxJobsPerQueue
+					allJobs.push(ring.buffer[index]!)
+				}
 			}
 			allJobs.sort(
-				(a, b) =>
-					new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime()
+				(a, b) => Date.parse(b.completedAt) - Date.parse(a.completedAt)
 			)
 			return allJobs
 		},
 		getStats() {
 			const stats: CompletedJobStats = Object.create(null)
-			for (const [queueName, jobs] of completedJobsMap.entries()) {
-				const completed = jobs.filter((j) => j.status === 'completed').length
-				const failed = jobs.filter((j) => j.status === 'failed').length
-				stats[queueName] = { completed, failed }
+			for (const [queueName, ring] of completedJobsMap.entries()) {
+				stats[queueName] = { completed: ring.completed, failed: ring.failed }
 			}
 			return stats
 		}
@@ -68,6 +96,7 @@ export function createCompletedJobsStore(
 
 export function createNoopCompletedJobsStore(): CompletedJobsStore {
 	return {
+		enabled: false,
 		add() {},
 		getAll() {
 			return []
