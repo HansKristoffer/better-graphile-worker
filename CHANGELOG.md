@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.0.2](https://github.com/HansKristoffer/better-graphile-worker/compare/v3.0.1...v3.0.2) (2026-11-28)
+
+
+### Performance Improvements
+
+* speed up TypeScript checks, serial lanes, batch enqueue and job hot paths ([#41](https://github.com/HansKristoffer/better-graphile-worker/issues/41)) ([a213606](https://github.com/HansKristoffer/better-graphile-worker/commit/a2136064fc985d26d6e244ed46d30db46f534c40))
+
 ## [3.0.1](https://github.com/HansKristoffer/better-graphile-worker/compare/v3.0.0...v3.0.1) (2026-11-14)
 
 
