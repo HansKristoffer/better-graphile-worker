@@ -501,4 +501,96 @@ suite('worker pool on PostgreSQL', () => {
 			await small.end()
 		}
 	})
+
+	test('serial lane jobs do not trigger redundant getJob fetches without prefetch', async () => {
+		const events: WorkerEvents = new EventEmitter()
+		let getJobStarts = 0
+		events.on('worker:getJob:start', () => {
+			getJobStarts++
+		})
+		const lane = defineQueue({
+			name: 'serialNoNudge',
+			inputSchema: z.object({ n: z.number() }),
+			serial: true
+		})
+		let processed = 0
+		const allDone = Promise.withResolvers<void>()
+		const worker = createBetterWorker({
+			pgPool: pool,
+			schema,
+			queues: [lane],
+			handlers: {
+				serialNoNudge: () => {
+					if (++processed === 10) allDone.resolve()
+				}
+			},
+			concurrency: 4,
+			pollInterval: 60_000,
+			graphile: { events },
+			hooks: { createLogger: () => quiet }
+		})
+		await worker.createJobs(
+			'serialNoNudge',
+			Array.from({ length: 10 }, (_, n) => ({ n }))
+		)
+		await worker.start()
+		try {
+			await allDone.promise
+		} finally {
+			await worker.stop()
+		}
+		// 10 jobs + at most 4 initial worker polls; previously redundant nudges caused 20+.
+		expect(getJobStarts).toBeLessThanOrEqual(15)
+	})
+
+	test('secondLookOnNotify coalesces bursts onto one timer and cancels on stop', async () => {
+		const events: WorkerEvents = new EventEmitter()
+		let nudges = 0
+		let poolRef: WorkerPool | undefined
+		const gotNudge = Promise.withResolvers<void>()
+		events.once('pool:create', ({ workerPool }) => {
+			poolRef = workerPool
+			const orig = workerPool.nudge.bind(workerPool)
+			workerPool.nudge = (count) => {
+				nudges++
+				gotNudge.resolve()
+				orig(count)
+			}
+		})
+		const worker = createBetterWorker({
+			pgPool: pool,
+			schema,
+			queues: [reply],
+			handlers: { reply: () => {} },
+			pollInterval: 60_000,
+			secondLookOnNotify: 15,
+			graphile: { events },
+			hooks: { createLogger: () => quiet }
+		})
+		await worker.start()
+		try {
+			// Emit 25 simultaneous notifications in one tick.
+			for (let i = 0; i < 25; i++) {
+				events.emit('pool:listen:notification', {
+					ctx: {} as never,
+					workerPool: poolRef!,
+					client: {} as never,
+					message: { channel: 'jobs:insert', processId: 1 } as never
+				})
+			}
+			await gotNudge.promise
+			expect(nudges).toBeLessThanOrEqual(2)
+		} finally {
+			await worker.stop()
+		}
+		const countAfterStop = nudges
+		// Emit another notification right before stop check; listener is detached.
+		events.emit('pool:listen:notification', {
+			ctx: {} as never,
+			workerPool: poolRef!,
+			client: {} as never,
+			message: { channel: 'jobs:insert', processId: 1 } as never
+		})
+		expect(nudges).toBe(countAfterStop)
+	})
 })

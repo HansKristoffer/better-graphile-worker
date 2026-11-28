@@ -1,14 +1,17 @@
 import type { JobHelpers } from 'graphile-worker'
 import {
+	type AnyQueueContract,
 	type JobContext,
-	type QueueContract,
 	type HandlerFreeQueueContract,
 	type InlineQueues,
+	type ProgressSchemaOf,
 	type RunnableQueue,
 	type QueueHandlers,
+	type ZodParserSchema,
 	CRON_INIT_SUFFIX,
 	parseContinueRunAt
 } from './queue.js'
+import type { ProgressOf } from './progress.js'
 import type { JobLogger, LogAttributes } from './hooks.js'
 import { createNoopSpan } from './otel.js'
 import type {
@@ -46,9 +49,9 @@ export type CapturedLog = {
 }
 
 export type CapturedEnqueue<
-	T extends readonly QueueContract[] = readonly QueueContract[]
+	T extends readonly AnyQueueContract[] = readonly AnyQueueContract[]
 > = T[number] extends infer Q
-	? Q extends QueueContract
+	? Q extends AnyQueueContract
 		? {
 				id: string
 				queue: Q['name']
@@ -64,17 +67,20 @@ export type CapturedContinue = {
 	runAt: Date | undefined
 }
 
-type ProcessArgs<T extends readonly QueueContract[]> = T[number] extends infer Q
-	? Q extends QueueContract
-		? [
-				queueName: Q['name'],
-				payload: InferInput<Q>,
-				extras?: Partial<JobContext<T, Q['name']>>
-			]
+type ProcessArgs<T extends readonly AnyQueueContract[]> =
+	T[number] extends infer Q
+		? Q extends AnyQueueContract
+			? [
+					queueName: Q['name'],
+					payload: InferInput<Q>,
+					extras?: Partial<
+						JobContext<T, Q['name'], ProgressOf<ProgressSchemaOf<Q>>>
+					>
+				]
+			: never
 		: never
-	: never
 
-export type TestHarness<T extends readonly QueueContract[]> = {
+export type TestHarness<T extends readonly AnyQueueContract[]> = {
 	logs: CapturedLog[]
 	enqueued: CapturedEnqueue<T>[]
 	/** Runs that ended with `ctx.continue()`; `process()` resolves normally for them. */
@@ -85,7 +91,9 @@ export type TestHarness<T extends readonly QueueContract[]> = {
 	): Promise<{ ctx: JobContext<T, Args[0]>; logs: CapturedLog[] }>
 	init<N extends CronInitQueueName<T>>(
 		queueName: N,
-		extras?: Partial<JobContext<T, `${NoInfer<N>}_cron-init`>>
+		extras?: Partial<
+			JobContext<T, `${NoInfer<N>}_cron-init`, ProgressOf<undefined>>
+		>
 	): Promise<readonly QueueInput<N, T>[]>
 	context<const N extends QueueName<T>>(
 		queueName: N,
@@ -186,13 +194,13 @@ export function createTestHarness<
 	const TQueues extends readonly RunnableQueue[]
 >(queues: TQueues & NoInfer<InlineQueues<TQueues>>): TestHarness<TQueues>
 export function createTestHarness<
-	const TQueues extends readonly QueueContract[]
+	const TQueues extends readonly AnyQueueContract[]
 >(
 	contracts: TQueues & readonly HandlerFreeQueueContract[],
 	handlers: NoInfer<QueueHandlers<TQueues>>
 ): TestHarness<TQueues>
 export function createTestHarness<
-	const TQueues extends readonly QueueContract[]
+	const TQueues extends readonly AnyQueueContract[]
 >(contracts: TQueues, handlers?: QueueHandlers<TQueues>): TestHarness<TQueues> {
 	const queues = normalizeWorkerQueues(contracts, handlers)
 	const logs: CapturedLog[] = []
@@ -313,7 +321,8 @@ export function createTestHarness<
 		// Like the worker, progress persists per job id; init jobs are untyped.
 		const progress = createProgressRunner({
 			initial: progressValues.get(cacheId),
-			schema: queues.find((queue) => queue.name === queueName)?.progressSchema,
+			schema: queues.find((queue) => queue.name === queueName)
+				?.progressSchema as ZodParserSchema | undefined,
 			write: async (value) => {
 				progressValues.set(cacheId, value)
 			}

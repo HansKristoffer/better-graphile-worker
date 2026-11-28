@@ -1,5 +1,10 @@
 import type z from 'zod'
-import { assertJsonValue, type JsonValue } from './validation.js'
+import type { ZodParserSchema, ZodSchemaLike } from './queue.js'
+import {
+	cloneJsonValue,
+	safeParseSchema,
+	type JsonValue
+} from './validation.js'
 
 /** Progress of the running job, persisted in its PostgreSQL row. */
 export type JobProgress<TValue = JsonValue, TInput = TValue> = {
@@ -13,11 +18,13 @@ export type JobProgress<TValue = JsonValue, TInput = TValue> = {
 
 type ProgressTypes<P, S = Exclude<P, undefined>> = [S] extends [never]
 	? [JsonValue, JsonValue]
-	: z.ZodType extends S
+	: ZodSchemaLike extends S
 		? [JsonValue, JsonValue]
-		: S extends z.ZodType
-			? [z.output<S>, z.input<S>]
-			: [JsonValue, JsonValue]
+		: z.ZodType extends S
+			? [JsonValue, JsonValue]
+			: S extends ZodSchemaLike
+				? [S['_zod']['output'], S['_zod']['input']]
+				: [JsonValue, JsonValue]
 /** Progress for a queue's optional `progressSchema`; untyped queues use JSON values. */
 export type ProgressOf<P> = JobProgress<
 	ProgressTypes<P>[0],
@@ -34,6 +41,8 @@ const PROGRESS_WRITE_INTERVAL_MS = 1000
 export type ProgressRunner = JobProgress<unknown, unknown> & {
 	/** Stop accepting values, optionally persist the latest one, and await writes. */
 	close(persist: boolean): Promise<void>
+	/** Sync fast-path for callers: returns undefined if nothing was written or pending. */
+	closeFast(persist: boolean): Promise<void> | undefined
 }
 
 /**
@@ -43,7 +52,7 @@ export type ProgressRunner = JobProgress<unknown, unknown> & {
 export function createProgressRunner(options: {
 	write: (value: unknown) => Promise<void>
 	initial: unknown
-	schema?: z.ZodType | undefined
+	schema?: ZodParserSchema | undefined
 }): ProgressRunner {
 	let value = options.initial
 	let dirty = false
@@ -51,26 +60,25 @@ export function createProgressRunner(options: {
 	let closed = false
 	let lastWrite = Number.NEGATIVE_INFINITY
 	let timer: ReturnType<typeof setTimeout> | undefined
-	let writes: Promise<void> = Promise.resolve()
+	let writes: Promise<void> | undefined
 	let failure: { error: unknown } | undefined
 
 	function write(): Promise<void> {
 		clearTimeout(timer)
 		timer = undefined
-		if (!dirty || queued) return writes
+		if (!dirty || queued) return writes ?? Promise.resolve()
 		queued = true
 		lastWrite = Date.now()
-		writes = writes
-			.then(async () => {
-				queued = false
-				if (!dirty) return
-				dirty = false
-				await options.write(value)
-			})
-			.catch((error: unknown) => {
-				failure = { error }
-				dirty = true
-			})
+		const run = async () => {
+			queued = false
+			if (!dirty) return
+			dirty = false
+			await options.write(value)
+		}
+		writes = (writes ? writes.then(run) : run()).catch((error: unknown) => {
+			failure = { error }
+			dirty = true
+		})
 		return writes
 	}
 	function rethrow() {
@@ -83,17 +91,32 @@ export function createProgressRunner(options: {
 		if (closed) throw new Error('ctx.progress was used after the job finished')
 	}
 
+	async function closeAsync(persist: boolean): Promise<void> {
+		closed = true
+		if (persist) await write()
+		clearTimeout(timer)
+		timer = undefined
+		if (writes) await writes
+		rethrow()
+	}
+
 	return {
 		get: () => value,
 		async set(input) {
 			assertOpen()
 			rethrow()
-			const next = options.schema
-				? await options.schema.parseAsync(input)
-				: input
-			assertJsonValue(next)
+			let next: unknown
+			if (options.schema) {
+				const parsed = safeParseSchema(options.schema, input)
+				const resolved = parsed instanceof Promise ? await parsed : parsed
+				if (!resolved.success) throw resolved.error
+				next = resolved.data
+			} else {
+				next = input
+			}
+			const cloned = cloneJsonValue(next)
 			assertOpen()
-			value = JSON.parse(JSON.stringify(next))
+			value = cloned
 			dirty = true
 			if (timer) return
 			const wait = lastWrite + PROGRESS_WRITE_INTERVAL_MS - Date.now()
@@ -108,13 +131,13 @@ export function createProgressRunner(options: {
 			await write()
 			rethrow()
 		},
-		async close(persist) {
-			closed = true
-			if (persist) await write()
-			clearTimeout(timer)
-			timer = undefined
-			await writes
-			rethrow()
+		close: closeAsync,
+		closeFast(persist) {
+			if (!dirty && !queued && !timer && !writes && !failure) {
+				closed = true
+				return undefined
+			}
+			return closeAsync(persist)
 		}
 	}
 }

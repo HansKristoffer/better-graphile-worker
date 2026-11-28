@@ -68,7 +68,8 @@ export function outcomeTablesSql(schema: string): string {
 CREATE INDEX IF NOT EXISTS ${JOB_OUTCOMES_TABLE}_finished_at ON ${table} (finished_at);`
 }
 
-// ponytail: one unbounded delete per maintenance pass; batch it if a backlog ever locks too long.
+const OUTCOME_PRUNE_LIMIT = 5000
+
 export async function pruneJobOutcomes(
 	client: Pick<PoolClient, 'query'>,
 	schema: string,
@@ -80,6 +81,7 @@ export async function pruneJobOutcomes(
 	SELECT job_id FROM ${table}
 	WHERE finished_at < now() - make_interval(secs => $1::double precision / 1000)
 	FOR UPDATE SKIP LOCKED
+	LIMIT ${OUTCOME_PRUNE_LIMIT}
 )`,
 		[retention]
 	)

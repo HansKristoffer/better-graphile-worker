@@ -63,10 +63,54 @@ export function parseContinueRunAt(
 	return runAt
 }
 
+/** Structural Zod v4 schema handle; avoids classic-interface variance checks at scale. */
+export type ZodSchemaLike = {
+	readonly _zod: {
+		readonly input: unknown
+		readonly output: unknown
+	}
+}
+
+/** Zod v4 parser shape required at runtime by queue schemas. */
+export type ZodParserSchema = ZodSchemaLike & {
+	safeParse(data: unknown): {
+		readonly success: boolean
+		readonly data?: unknown
+		readonly error?: {
+			readonly issues: readonly {
+				readonly path: PropertyKey[]
+				readonly message: string
+			}[]
+		}
+	}
+	safeParseAsync(data: unknown): Promise<{
+		readonly success: boolean
+		readonly data?: unknown
+		readonly error?: {
+			readonly issues: readonly {
+				readonly path: PropertyKey[]
+				readonly message: string
+			}[]
+		}
+	}>
+	parseAsync(data: unknown): Promise<unknown>
+}
+
+/** Lightweight supertype of `QueueContract` for generic constraints without `z.ZodType` variance checks. */
+export type AnyQueueContract = QueueContract<
+	string,
+	ZodSchemaLike | undefined,
+	ZodSchemaLike | undefined,
+	ZodSchemaLike | undefined
+>
+
 /** Context object passed to process and init functions */
 export type JobContext<
-	TQueues extends readonly QueueContract[] = readonly QueueContract[],
-	TName extends string = string
+	TQueues extends readonly AnyQueueContract[] = readonly QueueContract[],
+	TName extends string = string,
+	TProgress = ProgressOf<
+		ProgressSchemaOf<Extract<TQueues[number], { name: TName }>>
+	>
 > = {
 	jobId: string
 	queue: TName
@@ -85,9 +129,7 @@ export type JobContext<
 	cron?: JobCronMeta | undefined
 	step: JobStep<TQueues[number]>
 	/** Progress readable from outside the worker; typed by the queue's `progressSchema`. */
-	progress: ProgressOf<
-		ProgressSchemaOf<Extract<TQueues[number], { name: TName }>>
-	>
+	progress: TProgress
 	/**
 	 * End this run successfully and enqueue the same job again (same input, lane, key,
 	 * priority, flags, steps and progress, fresh attempts). Code after it never runs.
@@ -97,9 +139,9 @@ export type JobContext<
 
 export type QueueContract<
 	TName extends string = string,
-	TSchema extends z.ZodType | undefined = z.ZodType | undefined,
-	TProgress extends z.ZodType | undefined = z.ZodType | undefined,
-	TOutput extends z.ZodType | undefined = z.ZodType | undefined
+	TSchema extends ZodSchemaLike | undefined = z.ZodType | undefined,
+	TProgress extends ZodSchemaLike | undefined = z.ZodType | undefined,
+	TOutput extends ZodSchemaLike | undefined = z.ZodType | undefined
 > = {
 	readonly name: TName
 	readonly inputSchema?: TSchema
@@ -137,27 +179,29 @@ export type QueueContract<
 	readonly cronOptions?: Readonly<QueueCronOptions>
 	/** Synchronous, pure: derive a lane, key, priority or flags from each job's wire input. */
 	deriveJobOptions?(
-		input: TSchema extends z.ZodType ? z.input<NoInfer<TSchema>> : never
+		input: TSchema extends ZodSchemaLike
+			? NoInfer<TSchema>['_zod']['input']
+			: never
 	): DerivedJobOptions
 }
 
 /** A queue's `progressSchema`, or undefined when it has none. */
 export type ProgressSchemaOf<Q> = Q extends {
-	readonly progressSchema?: infer P extends z.ZodType | undefined
+	readonly progressSchema?: infer P extends ZodSchemaLike | undefined
 }
 	? P
 	: undefined
 
 /** A queue's `outputSchema`, or undefined when it has none. */
 export type OutputSchemaOf<Q> = Q extends {
-	readonly outputSchema?: infer O extends z.ZodType | undefined
+	readonly outputSchema?: infer O extends ZodSchemaLike | undefined
 }
 	? O
 	: undefined
 
 /** What a handler returns: its `outputSchema` input, or nothing without one. */
-export type ProcessResult<O> = [O] extends [z.ZodType]
-	? JsonOutput<z.input<O>> | Promise<JsonOutput<z.input<O>>>
+export type ProcessResult<O> = [O] extends [ZodSchemaLike]
+	? JsonOutput<O['_zod']['input']> | Promise<JsonOutput<O['_zod']['input']>>
 	: Promise<void> | void
 /** Outputs are stored as JSON; encode dates as strings and transform them back. */
 type JsonOutput<T> = [Exclude<T, undefined>] extends [
@@ -177,18 +221,19 @@ export type QueueFailureHandler<Input> = (
 ) => void | Promise<void>
 
 /** Shared contracts cannot carry competing inline handler implementations. */
-export type HandlerFreeQueueContract<Q extends QueueContract = QueueContract> =
-	Q & {
-		readonly processFn?: never
-		readonly initFn?: never
-		readonly onPermanentFailure?: never
-	}
+export type HandlerFreeQueueContract<
+	Q extends AnyQueueContract = AnyQueueContract
+> = Q & {
+	readonly processFn?: never
+	readonly initFn?: never
+	readonly onPermanentFailure?: never
+}
 
 export type RegularQueueContract<
-	S extends z.ZodType,
+	S extends ZodSchemaLike,
 	N extends string = string,
-	P extends z.ZodType | undefined = undefined,
-	O extends z.ZodType | undefined = undefined
+	P extends ZodSchemaLike | undefined = undefined,
+	O extends ZodSchemaLike | undefined = undefined
 > = QueueContract<N, S, P, O> & {
 	readonly inputSchema: S
 	readonly cron?: never
@@ -196,17 +241,17 @@ export type RegularQueueContract<
 }
 export type CronQueueContract<
 	N extends string = string,
-	P extends z.ZodType | undefined = undefined
+	P extends ZodSchemaLike | undefined = undefined
 > = QueueContract<N, undefined, P, undefined> & {
 	readonly cron: CronSchedule
 	readonly inputSchema?: never
 	readonly deriveJobOptions?: never
 }
 export type CronInitQueueContract<
-	S extends z.ZodType,
+	S extends ZodSchemaLike,
 	N extends string = string,
-	P extends z.ZodType | undefined = undefined,
-	O extends z.ZodType | undefined = undefined
+	P extends ZodSchemaLike | undefined = undefined,
+	O extends ZodSchemaLike | undefined = undefined
 > = QueueContract<N, S, P, O> & {
 	readonly cron: CronSchedule
 	readonly inputSchema: S
@@ -217,29 +262,28 @@ export type InlineJobContext<
 	TName extends string = string,
 	TProgress = ProgressOf<undefined>
 > = Omit<
-	JobContext<readonly QueueContract[], TName>,
-	'createJob' | 'createJobs' | 'progress'
+	JobContext<readonly AnyQueueContract[], TName, TProgress>,
+	'createJob' | 'createJobs'
 > & {
 	createJob: CreateJobForQueueFn
 	createJobs: CreateJobsForQueueFn
-	progress: TProgress
 }
 
 type InlineProcessHandler<
-	S extends z.ZodType | undefined,
+	S extends ZodSchemaLike | undefined,
 	N extends string,
-	P extends z.ZodType | undefined,
-	O extends z.ZodType | undefined = undefined
+	P extends ZodSchemaLike | undefined,
+	O extends ZodSchemaLike | undefined = undefined
 > = (
-	payload: S extends z.ZodType ? z.output<S> : undefined,
+	payload: S extends ZodSchemaLike ? S['_zod']['output'] : undefined,
 	ctx: InlineJobContext<N, ProgressOf<P>>
 ) => ProcessResult<O>
 
 export type RegularQueue<
-	S extends z.ZodType,
+	S extends ZodSchemaLike,
 	N extends string = string,
-	P extends z.ZodType | undefined = undefined,
-	O extends z.ZodType | undefined = undefined
+	P extends ZodSchemaLike | undefined = undefined,
+	O extends ZodSchemaLike | undefined = undefined
 > = RegularQueueContract<S, N, P, O> & {
 	readonly processFn: InlineProcessHandler<
 		NoInfer<S>,
@@ -248,21 +292,21 @@ export type RegularQueue<
 		NoInfer<O>
 	>
 	readonly initFn?: never
-	readonly onPermanentFailure?: QueueFailureHandler<z.input<NoInfer<S>>>
+	readonly onPermanentFailure?: QueueFailureHandler<NoInfer<S>['_zod']['input']>
 }
 export type CronQueue<
 	N extends string = string,
-	P extends z.ZodType | undefined = undefined
+	P extends ZodSchemaLike | undefined = undefined
 > = CronQueueContract<N, P> & {
 	readonly processFn: InlineProcessHandler<undefined, NoInfer<N>, NoInfer<P>>
 	readonly initFn?: never
 	readonly onPermanentFailure?: QueueFailureHandler<undefined>
 }
 export type CronInitQueue<
-	S extends z.ZodType,
+	S extends ZodSchemaLike,
 	N extends string = string,
-	P extends z.ZodType | undefined = undefined,
-	O extends z.ZodType | undefined = undefined
+	P extends ZodSchemaLike | undefined = undefined,
+	O extends ZodSchemaLike | undefined = undefined
 > = CronInitQueueContract<S, N, P, O> & {
 	readonly processFn: InlineProcessHandler<
 		NoInfer<S>,
@@ -272,29 +316,31 @@ export type CronInitQueue<
 	>
 	readonly initFn: (
 		ctx: InlineJobContext<`${NoInfer<N>}_cron-init`>
-	) => Promise<readonly z.input<NoInfer<S>>[]> | readonly z.input<NoInfer<S>>[]
+	) =>
+		| Promise<readonly NoInfer<S>['_zod']['input'][]>
+		| readonly NoInfer<S>['_zod']['input'][]
 	/** Called for the queue's jobs, not for a failed `initFn` run. */
-	readonly onPermanentFailure?: QueueFailureHandler<z.input<NoInfer<S>>>
+	readonly onPermanentFailure?: QueueFailureHandler<NoInfer<S>['_zod']['input']>
 }
 
 /** Handler presence only; concrete definitions retain their schema and context. */
-export type RunnableQueue = QueueContract & {
+export type RunnableQueue = AnyQueueContract & {
 	readonly processFn: (...args: never[]) => unknown
 }
 
 /** Validate schema/handler agreement even for manually constructed definitions. */
-type InlineQueueDefinition<Q extends QueueContract> = Q extends {
+type InlineQueueDefinition<Q extends AnyQueueContract> = Q extends {
 	cron: CronSchedule
-	inputSchema: infer S extends z.ZodType
+	inputSchema: infer S extends ZodSchemaLike
 }
 	? CronInitQueue<S, Q['name'], ProgressSchemaOf<Q>, OutputSchemaOf<Q>>
-	: Q extends { inputSchema: infer S extends z.ZodType }
+	: Q extends { inputSchema: infer S extends ZodSchemaLike }
 		? RegularQueue<S, Q['name'], ProgressSchemaOf<Q>, OutputSchemaOf<Q>>
 		: Q extends { cron: CronSchedule }
 			? CronQueue<Q['name'], ProgressSchemaOf<Q>>
 			: never
 
-export type InlineQueues<T extends readonly QueueContract[]> = {
+export type InlineQueues<T extends readonly AnyQueueContract[]> = {
 	[K in keyof T]: InlineQueueDefinition<T[K]>
 }
 
@@ -304,77 +350,96 @@ export type QueueRunner<R extends string> = [R] extends [never]
 	: { readonly runner: R }
 type WithRunner<R extends string> = { readonly runner?: R }
 
+/** When `progressSchema` or `outputSchema` is omitted, TS falls back to the parameter constraint; normalize it to `undefined` in returned contracts so they stay assignable to `QueueContract`. */
+type ResolveOptionalSchema<T> = [ZodParserSchema] extends [T] ? undefined : T
+
 /** Define a queue with inferred inline handlers, or a shared handler-free contract. */
 export function defineQueue<
-	S extends z.ZodType,
+	S extends ZodParserSchema,
 	const N extends string,
-	P extends z.ZodType | undefined = undefined,
-	O extends z.ZodType | undefined = undefined,
+	P extends ZodParserSchema | undefined = undefined,
+	O extends ZodParserSchema | undefined = undefined,
 	const R extends string = never
 >(
 	config: RegularQueue<S, N, P, O> & WithRunner<R>
-): RegularQueue<S, N, P, O> & QueueRunner<R>
+): RegularQueue<S, N, ResolveOptionalSchema<P>, ResolveOptionalSchema<O>> &
+	QueueRunner<R>
 export function defineQueue<
 	const N extends string,
-	P extends z.ZodType | undefined = undefined,
+	P extends ZodParserSchema | undefined = undefined,
 	const R extends string = never
->(config: CronQueue<N, P> & WithRunner<R>): CronQueue<N, P> & QueueRunner<R>
+>(
+	config: CronQueue<N, P> & WithRunner<R>
+): CronQueue<N, ResolveOptionalSchema<P>> & QueueRunner<R>
 export function defineQueue<
-	S extends z.ZodType,
+	S extends ZodParserSchema,
 	const N extends string,
-	P extends z.ZodType | undefined = undefined,
-	O extends z.ZodType | undefined = undefined,
+	P extends ZodParserSchema | undefined = undefined,
+	O extends ZodParserSchema | undefined = undefined,
 	const R extends string = never
 >(
 	config: CronInitQueue<S, N, P, O> & WithRunner<R>
-): CronInitQueue<S, N, P, O> & QueueRunner<R>
+): CronInitQueue<S, N, ResolveOptionalSchema<P>, ResolveOptionalSchema<O>> &
+	QueueRunner<R>
 export function defineQueue<
-	S extends z.ZodType,
+	S extends ZodParserSchema,
 	const N extends string,
-	P extends z.ZodType | undefined = undefined,
-	O extends z.ZodType | undefined = undefined,
+	P extends ZodParserSchema | undefined = undefined,
+	O extends ZodParserSchema | undefined = undefined,
 	const R extends string = never
 >(
 	config: HandlerFreeQueueContract<RegularQueueContract<S, N, P, O>> &
 		WithRunner<R>
-): RegularQueueContract<S, N, P, O> & QueueRunner<R>
+): RegularQueueContract<
+	S,
+	N,
+	ResolveOptionalSchema<P>,
+	ResolveOptionalSchema<O>
+> &
+	QueueRunner<R>
 export function defineQueue<
 	const N extends string,
-	P extends z.ZodType | undefined = undefined,
+	P extends ZodParserSchema | undefined = undefined,
 	const R extends string = never
 >(
 	config: HandlerFreeQueueContract<CronQueueContract<N, P>> & WithRunner<R>
-): CronQueueContract<N, P> & QueueRunner<R>
+): CronQueueContract<N, ResolveOptionalSchema<P>> & QueueRunner<R>
 export function defineQueue<
-	S extends z.ZodType,
+	S extends ZodParserSchema,
 	const N extends string,
-	P extends z.ZodType | undefined = undefined,
-	O extends z.ZodType | undefined = undefined,
+	P extends ZodParserSchema | undefined = undefined,
+	O extends ZodParserSchema | undefined = undefined,
 	const R extends string = never
 >(
 	config: HandlerFreeQueueContract<CronInitQueueContract<S, N, P, O>> &
 		WithRunner<R>
-): CronInitQueueContract<S, N, P, O> & QueueRunner<R>
-export function defineQueue(config: QueueContract): QueueContract {
+): CronInitQueueContract<
+	S,
+	N,
+	ResolveOptionalSchema<P>,
+	ResolveOptionalSchema<O>
+> &
+	QueueRunner<R>
+export function defineQueue(config: AnyQueueContract): AnyQueueContract {
 	return config
 }
 
 type ProcessHandler<
-	Q extends QueueContract,
-	T extends readonly QueueContract[]
+	Q extends AnyQueueContract,
+	T extends readonly AnyQueueContract[]
 > = (
 	payload: InferPayload<Q>,
-	ctx: JobContext<T, Q['name']>
+	ctx: JobContext<T, Q['name'], ProgressOf<ProgressSchemaOf<Q>>>
 ) => ProcessResult<OutputSchemaOf<Q>>
-export type QueueHandlers<T extends readonly QueueContract[]> = {
+export type QueueHandlers<T extends readonly AnyQueueContract[]> = {
 	[Q in T[number] as Q['name']]: Q extends {
 		cron: CronSchedule
-		inputSchema: z.ZodType
+		inputSchema: ZodSchemaLike
 	}
 		? {
 				processFn: ProcessHandler<Q, T>
 				initFn: (
-					ctx: JobContext<T, `${Q['name']}_cron-init`>
+					ctx: JobContext<T, `${Q['name']}_cron-init`, ProgressOf<undefined>>
 				) => Promise<readonly InferInput<Q>[]> | readonly InferInput<Q>[]
 				onPermanentFailure?: QueueFailureHandler<InferInput<Q>>
 			}
@@ -392,13 +457,13 @@ export const CRON_INIT_SUFFIX = '_cron-init' as const
 /** Preserve concrete schemas and names when narrowing contract variants. */
 type NarrowQueue<Q, Shape> = Q extends Shape ? Q : Q & Readonly<Shape>
 
-export function isCronInitQueue<Q extends QueueContract>(
+export function isCronInitQueue<Q extends AnyQueueContract>(
 	queue: Q
 ): queue is NarrowQueue<Q, { cron: CronSchedule; inputSchema: z.ZodType }> {
 	return queue.cron !== undefined && queue.inputSchema !== undefined
 }
 
-export function isRegularQueue<Q extends QueueContract>(
+export function isRegularQueue<Q extends AnyQueueContract>(
 	queue: Q
 ): queue is NarrowQueue<Q, { inputSchema: z.ZodType; cron?: undefined }> {
 	return (
@@ -408,14 +473,14 @@ export function isRegularQueue<Q extends QueueContract>(
 	)
 }
 
-export function isCronQueue<Q extends QueueContract>(
+export function isCronQueue<Q extends AnyQueueContract>(
 	queue: Q
 ): queue is NarrowQueue<Q, { cron: CronSchedule; inputSchema?: undefined }> {
 	return queue.cron !== undefined && queue.inputSchema === undefined
 }
 
 export function getQueueType(
-	queue: QueueContract
+	queue: AnyQueueContract
 ): 'regular' | 'cron' | 'cron-init' {
 	if (queue.cron !== undefined && queue.inputSchema !== undefined)
 		return 'cron-init'
@@ -423,7 +488,7 @@ export function getQueueType(
 	return 'regular'
 }
 
-export function hasInputSchema<Q extends QueueContract>(
+export function hasInputSchema<Q extends AnyQueueContract>(
 	queue: Q
 ): queue is NarrowQueue<Q, { inputSchema: z.ZodType }> {
 	return 'inputSchema' in queue && queue.inputSchema !== undefined

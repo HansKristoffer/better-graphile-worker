@@ -963,3 +963,14 @@ export const prepareDouble: publicApi.PrepareJobFn<typeof pooled> = async (
 export const enqueueDouble: publicApi.EnqueueInTransactionFn<
 	typeof pooled
 > = async (_tx: PrismaTransactionLike, _job) => null
+
+// Readonly id arrays, empty workers, defaultRunner pool CLI, and listJobs queue autocomplete.
+const readonlyIds = ['1', '2'] as const
+void worker.retryJobs(readonlyIds)
+void worker.failJobs(readonlyIds, 'manual')
+createBetterWorker({ pgPool: pool, queues: [] })
+createBetterWorker({ pgPool: pool, queues: [] as const })
+createCli(partial)
+void worker.listJobs({ queue: 'email' })
+void worker.listJobs({ queue: 'gather_cron-init' })
+void worker.listJobs({ queue: 'dynamic-queue-name' })

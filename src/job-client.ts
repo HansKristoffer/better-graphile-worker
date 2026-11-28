@@ -1,7 +1,7 @@
 import { compact } from './options.js'
 import type { Pool } from 'pg'
 import type { WorkerUtils } from 'graphile-worker'
-import type { QueueContract } from './queue.js'
+import type { AnyQueueContract } from './queue.js'
 import type { BetterWorkerHooks } from './hooks.js'
 import {
 	bindCreateJob,
@@ -27,7 +27,7 @@ import type {
 	PrepareJobsFn
 } from './types.js'
 
-export type JobClientOptions<TQueues extends readonly QueueContract[]> = {
+export type JobClientOptions<TQueues extends readonly AnyQueueContract[]> = {
 	pgPool: Pool
 	queues: TQueues
 	schema?: string
@@ -44,7 +44,7 @@ export type JobClientOptions<TQueues extends readonly QueueContract[]> = {
 	autoMigrate?: boolean
 }
 
-export type JobClient<TQueues extends readonly QueueContract[]> = {
+export type JobClient<TQueues extends readonly AnyQueueContract[]> = {
 	readonly schema: string
 	readonly queues: TQueues
 	readonly createJob: CreateJobFn<TQueues>
@@ -78,9 +78,9 @@ export type JobClient<TQueues extends readonly QueueContract[]> = {
 	getJob(id: string): Promise<JobState>
 }
 
-export function createJobClient<const TQueues extends readonly QueueContract[]>(
-	options: JobClientOptions<TQueues>
-): JobClient<TQueues> {
+export function createJobClient<
+	const TQueues extends readonly AnyQueueContract[]
+>(options: JobClientOptions<TQueues>): JobClient<TQueues> {
 	assertUniqueQueueNames(options.queues)
 
 	const schema = options.schema ?? DEFAULT_GRAPHILE_WORKER_SCHEMA

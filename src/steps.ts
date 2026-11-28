@@ -1,7 +1,6 @@
 import type { JobHelpers } from 'graphile-worker'
-import type z from 'zod'
 import type { JobSpan } from './hooks.js'
-import type { QueueContract } from './queue.js'
+import type { AnyQueueContract, ZodSchemaLike } from './queue.js'
 import type { InferOutput, ReferenceInput } from './types.js'
 import {
 	decodeWaitCheckpoint,
@@ -11,14 +10,16 @@ import {
 } from './waits.js'
 import { NonRetriableError, StepSerializationError } from './errors.js'
 import {
+	assertPayloadEnvelope,
 	extractStepCache,
+	isPlainObject,
 	type StepCache,
 	type StepCacheEntry
 } from './payload.js'
 import { writeCheckpoint } from './private-jobs.js'
 import {
-	assertJsonValue,
 	assertInteger,
+	cloneJsonValue,
 	type JsonCompatible,
 	type JsonValue
 } from './validation.js'
@@ -34,7 +35,7 @@ type WaitArgs<Input> = undefined extends Input
  * `TQueue` is the queues a context may wait on: any reference for inline handlers, the
  * registry's queues for a handlers registry.
  */
-export type JobStep<TQueue extends QueueContract = QueueContract> = {
+export type JobStep<TQueue extends AnyQueueContract = AnyQueueContract> = {
 	run<T>(
 		id: string,
 		fn: () => Promise<T> | T,
@@ -58,7 +59,7 @@ export type JobStep<TQueue extends QueueContract = QueueContract> = {
 	 * and a tuple of inputs returns a tuple of results.
 	 */
 	batchTriggerAndWait<
-		const Q extends TQueue & { inputSchema: z.ZodType },
+		const Q extends TQueue & { inputSchema: ZodSchemaLike },
 		// Only the shape is inferred; each element is checked against the child's input.
 		const I extends readonly unknown[]
 	>(
@@ -75,7 +76,7 @@ export type JobStep<TQueue extends QueueContract = QueueContract> = {
 export type WaitBackend = {
 	wait(
 		id: string,
-		queue: QueueContract,
+		queue: AnyQueueContract,
 		inputs: readonly unknown[],
 		batch: boolean,
 		options: WaitOptions | undefined
@@ -89,8 +90,7 @@ export type StepStore = {
 }
 export function serializeStepOutput(stepId: string, value: unknown): unknown {
 	try {
-		assertJsonValue(value, true)
-		return value === undefined ? undefined : JSON.parse(JSON.stringify(value))
+		return cloneJsonValue(value, true)
 	} catch (error) {
 		throw new StepSerializationError(stepId, { cause: error })
 	}
@@ -102,7 +102,7 @@ export function createStepRunner(options: {
 	assertActive?: () => void
 	waits?: WaitBackend | undefined
 }): JobStep {
-	const pending = new Map<string, Promise<unknown>>()
+	let pending: Map<string, Promise<unknown>> | undefined
 	function begin(id: string) {
 		options.assertActive?.()
 		if (typeof id !== 'string' || !id.length)
@@ -130,7 +130,7 @@ export function createStepRunner(options: {
 			event('step.cache_hit', id)
 			return decode(cached.isVoid ? undefined : cached.output)
 		}
-		let work = pending.get(id)
+		let work = pending?.get(id)
 		if (!work) {
 			work = (async () => {
 				try {
@@ -148,14 +148,15 @@ export function createStepRunner(options: {
 					throw error
 				}
 			})()
+			pending ??= new Map()
 			pending.set(id, work)
-			void work.finally(() => pending.delete(id)).catch(() => {})
+			void work.finally(() => pending?.delete(id)).catch(() => {})
 		}
 		return decode(await work)
 	}
 	async function wait(
 		id: string,
-		queue: QueueContract,
+		queue: AnyQueueContract,
 		inputs: readonly unknown[],
 		batch: boolean,
 		waitOptions: WaitOptions | undefined
@@ -174,7 +175,7 @@ export function createStepRunner(options: {
 			throw new Error(
 				'ctx.step.triggerAndWait is not available in this context'
 			)
-		let work = pending.get(id)
+		let work = pending?.get(id)
 		if (!work) {
 			work = (async () => {
 				const { checkpoint, persisted } = await backend.wait(
@@ -190,8 +191,9 @@ export function createStepRunner(options: {
 				event('step.completed', id)
 				return checkpoint
 			})()
+			pending ??= new Map()
 			pending.set(id, work)
-			void work.finally(() => pending.delete(id)).catch(() => {})
+			void work.finally(() => pending?.delete(id)).catch(() => {})
 		}
 		return decodeWaitCheckpoint(id, queue, await work)
 	}
@@ -223,11 +225,28 @@ export function createPgStepStore(options: {
 	jobId: string
 	rawPayload: unknown
 }): StepStore {
-	const cache = new Map(Object.entries(extractStepCache(options.rawPayload)))
-	let writes: Promise<void> = Promise.resolve()
+	assertPayloadEnvelope(options.rawPayload)
+	const rawSteps = isPlainObject(options.rawPayload.steps)
+		? options.rawPayload.steps
+		: undefined
+	let cache: Map<string, StepCacheEntry> | undefined
+	let writes: Promise<void> | undefined
+	function ensureCache(): Map<string, StepCacheEntry> {
+		if (!cache) {
+			cache = rawSteps
+				? new Map(Object.entries(extractStepCache(options.rawPayload)))
+				: new Map()
+		}
+		return cache
+	}
 	return {
-		get: (id) => cache.get(id),
-		remember: (id, output) => cache.set(id, entry(output)),
+		get(id) {
+			if (!cache && !rawSteps) return undefined
+			return ensureCache().get(id)
+		},
+		remember(id, output) {
+			ensureCache().set(id, entry(output))
+		},
 		set(id, output) {
 			const checkpoint = entry(output)
 			const write = async () => {
@@ -238,9 +257,9 @@ export function createPgStepStore(options: {
 					id,
 					checkpoint
 				)
-				cache.set(id, checkpoint)
+				ensureCache().set(id, checkpoint)
 			}
-			const result = writes.then(write, write)
+			const result = writes ? writes.then(write, write) : write()
 			writes = result.catch(() => {})
 			return result
 		}

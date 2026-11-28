@@ -11,7 +11,11 @@ import { z } from 'zod'
 import { defineQueue } from './queue.js'
 import { defineQueues } from './define-queues.js'
 import { createBetterWorker } from './create-better-worker.js'
-import { resolveCrashRecovery, sweepDeadWorkers } from './maintenance.js'
+import {
+	createMaintenance,
+	resolveCrashRecovery,
+	sweepDeadWorkers
+} from './maintenance.js'
 
 const enabled = Boolean(process.env.DATABASE_URL)
 const suite = describe.skipIf(!enabled)
@@ -47,6 +51,71 @@ describe('crash recovery options', () => {
 		expect(() => resolveCrashRecovery({ heartbeatInterval: 0 })).toThrow(
 			'crashRecovery.heartbeatInterval'
 		)
+	})
+
+	test('createMaintenance serializes concurrent queries on its shared held client', async () => {
+		let inFlight = 0
+		let maxInFlight = 0
+		let inTx = false
+		let interleavedInTx = false
+		const releaseFirst = Promise.withResolvers<void>()
+		let sawBegin = false
+		const beginSeen = Promise.withResolvers<void>()
+
+		const fakeClient = {
+			on() {},
+			release() {},
+			async query(sql: string) {
+				inFlight++
+				if (inFlight > maxInFlight) maxInFlight = inFlight
+				try {
+					if (sql === 'BEGIN') {
+						inTx = true
+						sawBegin = true
+						beginSeen.resolve()
+						await releaseFirst.promise
+						return { rows: [], rowCount: 0 }
+					}
+					if (sql === 'COMMIT' || sql === 'ROLLBACK') {
+						inTx = false
+						return { rows: [], rowCount: 0 }
+					}
+					if (
+						inTx &&
+						sql.includes('bgw_worker_heartbeats') &&
+						sql.includes('INSERT')
+					) {
+						interleavedInTx = true
+					}
+					return { rows: [], rowCount: 0 }
+				} finally {
+					inFlight--
+				}
+			}
+		}
+		const fakePool = {
+			connect: async () => fakeClient
+		} as unknown as Pool
+
+		const maintenance = createMaintenance()
+		const opts = {
+			pgPool: fakePool,
+			schema: 'graphile_worker',
+			logger: quiet,
+			recovery: { heartbeatInterval: 60_000, staleAfter: 180_000 }
+		}
+		const r1 = maintenance.register('pool-1', opts)
+		await beginSeen.promise
+		expect(sawBegin).toBe(true)
+		// Register a second runner while the first sweep transaction is open.
+		const r2 = maintenance.register('pool-2', opts)
+		releaseFirst.resolve()
+		await r1.ready
+		await r2.ready
+		await r1.stop()
+		await r2.stop()
+		expect(maxInFlight).toBe(1)
+		expect(interleavedInTx).toBe(false)
 	})
 })
 

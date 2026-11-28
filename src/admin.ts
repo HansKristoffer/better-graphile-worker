@@ -4,7 +4,7 @@ import type { JobProgressSnapshot } from './progress.js'
 import { assertInteger } from './validation.js'
 import type { WorkerUtils } from 'graphile-worker'
 import type z from 'zod'
-import type { QueueContract } from './queue.js'
+import type { AnyQueueContract } from './queue.js'
 import type { CompletedJobStats } from './completed-jobs-store.js'
 import { formatCronSchedule, getQueueType, hasInputSchema } from './queue.js'
 import { DEFAULT_GRAPHILE_JOB_MAX_ATTEMPTS } from './create-job.js'
@@ -63,10 +63,10 @@ export type ListedJob = {
 
 export type JobListState = 'pending' | 'running' | 'failed'
 
-export type ListJobsOptions = {
+export type ListJobsOptions<TQueue extends string = string> = {
 	limit?: number
 	offset?: number
-	queue?: string
+	queue?: TQueue
 	state?: JobListState
 	/** Only the job with this `jobKey`. */
 	key?: string
@@ -78,7 +78,7 @@ export type ListJobsOptions = {
 export async function queryJobProgress(
 	utils: Pick<WorkerUtils, 'withPgClient'>,
 	schema: string,
-	queues: readonly QueueContract[],
+	queues: readonly AnyQueueContract[],
 	queue: string,
 	jobId: string
 ): Promise<JobProgressSnapshot | null> {
@@ -96,7 +96,7 @@ const DEFAULT_LIST_LIMIT = 100
 const MAX_LIST_LIMIT = 1000
 
 export function getQueueDefinitions(
-	queues: readonly QueueContract[],
+	queues: readonly AnyQueueContract[],
 	defaultMaxAttempts = DEFAULT_GRAPHILE_JOB_MAX_ATTEMPTS,
 	defaultTimeout?: number
 ): QueueDefinition[] {
@@ -205,13 +205,44 @@ export async function queryRecentJobs(
 		options.includePayload === true
 			? payloadDebugJoin(safeSchema)
 			: { column: 'NULL::json', join: '' }
-	const queue = options.queue ?? null
-	const state = options.state ?? null
 	if (
 		options.key !== undefined &&
 		(typeof options.key !== 'string' || !options.key)
 	)
 		throw new RangeError('Invalid job key')
+
+	const values: unknown[] = []
+	const param = (value: unknown) => `$${values.push(value)}`
+	const conditions: string[] = []
+	if (options.queue !== undefined)
+		conditions.push(`jobs.task_identifier = ${param(options.queue)}::text`)
+	if (options.state === 'pending')
+		conditions.push(
+			'jobs.locked_at IS NULL AND jobs.attempts < jobs.max_attempts'
+		)
+	else if (options.state === 'running')
+		conditions.push('jobs.locked_at IS NOT NULL')
+	else if (options.state === 'failed')
+		conditions.push(
+			'jobs.locked_at IS NULL AND jobs.attempts >= jobs.max_attempts'
+		)
+	if (options.before)
+		conditions.push(
+			`(jobs.created_at, jobs.id) < (${param(options.before.createdAt)}::timestamptz, ${param(options.before.id)}::bigint)`
+		)
+	if (options.key !== undefined)
+		conditions.push(`jobs.key = ${param(options.key)}::text`)
+
+	const whereClause = conditions.length
+		? `WHERE ${conditions.join(' AND ')}`
+		: ''
+	// `key` is unique, so skipping ORDER BY avoids sorting a single-row index lookup.
+	const orderClause =
+		options.key !== undefined
+			? ''
+			: 'ORDER BY jobs.created_at DESC, jobs.id DESC'
+	const limitParam = param(limit)
+	const offsetClause = offset > 0 ? ` OFFSET ${param(offset)}` : ''
 
 	const result = await utils.withPgClient(async (pgClient) => {
 		return pgClient.query<{
@@ -248,39 +279,11 @@ export async function queryRecentJobs(
 				jobs.last_error
 			FROM ${safeSchema}.jobs jobs
 			${debug.join}
-			WHERE
-				($2::text IS NULL OR jobs.task_identifier = $2)
-				AND (
-					$3::text IS NULL
-					OR (
-						$3 = 'pending'
-						AND jobs.locked_at IS NULL
-						AND jobs.attempts < jobs.max_attempts
-					)
-					OR (
-						$3 = 'running'
-						AND jobs.locked_at IS NOT NULL
-					)
-					OR (
-						$3 = 'failed'
-						AND jobs.locked_at IS NULL
-						AND jobs.attempts >= jobs.max_attempts
-					)
-				)
-			AND ($5::timestamptz IS NULL OR (jobs.created_at, jobs.id) < ($5::timestamptz, $6::bigint))
-			AND ($7::text IS NULL OR jobs.key = $7)
-			ORDER BY jobs.created_at DESC, jobs.id DESC
-			LIMIT $1 OFFSET $4
+			${whereClause}
+			${orderClause}
+			LIMIT ${limitParam}${offsetClause}
 		`,
-			[
-				limit,
-				queue,
-				state,
-				offset,
-				options.before?.createdAt ?? null,
-				options.before?.id ?? null,
-				options.key ?? null
-			]
+			values
 		)
 	})
 

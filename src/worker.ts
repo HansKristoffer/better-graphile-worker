@@ -15,8 +15,8 @@ import {
 } from 'graphile-worker'
 import { EventEmitter } from 'node:events'
 import type { Pool } from 'pg'
-import type z from 'zod'
 import {
+	type AnyQueueContract,
 	type JobContext,
 	CRON_INIT_SUFFIX,
 	getQueueType,
@@ -24,8 +24,8 @@ import {
 	parseContinueRunAt,
 	resolveSerialQueueName,
 	isCronQueue,
-	type QueueContract,
-	type QueueFailureHandler
+	type QueueFailureHandler,
+	type ZodParserSchema
 } from './queue.js'
 import { retryDelayAfter, type NormalizedQueue } from './registry.js'
 import type { CompletedJobsStore } from './completed-jobs-store.js'
@@ -41,7 +41,7 @@ import type {
 import type { CreateJobFn, CreateJobsFn, PreparedJob } from './types.js'
 import {
 	DEFAULT_GRAPHILE_JOB_MAX_ATTEMPTS,
-	parseQueuePayload,
+	parseQueuePayloadSyncOrAsync,
 	resolveEnqueueSpec
 } from './create-job.js'
 import {
@@ -55,11 +55,13 @@ import {
 	WorkerStoppedError
 } from './errors.js'
 import {
-	extractCronMeta,
-	extractProducerLink,
-	isPayloadEnvelope,
 	assertPayloadEnvelope,
-	injectTraceContext
+	extractCronMetaFromEnvelope,
+	extractProducerLinkFromEnvelope,
+	isPayloadEnvelope,
+	resolveValidTraceparent,
+	wrapEnvelope,
+	type PayloadEnvelope
 } from './payload.js'
 import { otelStatusCodes, withActiveSpan, type OtelApi } from './otel.js'
 import {
@@ -85,7 +87,7 @@ import type { JsonValue } from './validation.js'
 import { createProgressRunner, type ProgressRunner } from './progress.js'
 
 export type TaskListRuntime<
-	TQueues extends readonly QueueContract[] = readonly QueueContract[]
+	TQueues extends readonly AnyQueueContract[] = readonly AnyQueueContract[]
 > = {
 	hooks: BetterWorkerHooks
 	completedJobs: CompletedJobsStore
@@ -102,7 +104,7 @@ export type TaskListRuntime<
 	/** Settles once crash recovery has registered this worker; jobs wait for it. */
 	heartbeatReady?: () => Promise<void> | undefined
 	/** Every registered queue and prepared enqueue, used by `ctx.step.triggerAndWait`. */
-	queues?: readonly QueueContract[] | undefined
+	queues?: readonly AnyQueueContract[] | undefined
 	prepareJob?:
 		| ((name: string, data?: unknown) => Promise<PreparedJob>)
 		| undefined
@@ -145,12 +147,26 @@ export async function reportShutdownFailures(
 
 export { extractProducerLink } from './payload.js'
 
+const EMPTY_ENVELOPE: PayloadEnvelope = Object.freeze(wrapEnvelope(undefined))
+
+const NOOP_ASSERT_ACTIVE = () => {}
+
 /**
  * One run's signal and deadline. JavaScript cannot stop a handler that ignores its
  * signal, so on timeout the run is failed without it: the handler keeps running
  * detached, and everything it starts afterwards through the context is refused.
  */
 function createAttempt(parent: AbortSignal, timeout: number | undefined) {
+	if (timeout === undefined) {
+		return {
+			signal: parent,
+			assertActive: NOOP_ASSERT_ACTIVE,
+			run<T>(work: Promise<T>, _onAbandoned: (error?: unknown) => void) {
+				return work
+			},
+			dispose() {}
+		}
+	}
 	const controller = new AbortController()
 	const forward = () => controller.abort(parent.reason)
 	if (parent.aborted) forward()
@@ -164,7 +180,6 @@ function createAttempt(parent: AbortSignal, timeout: number | undefined) {
 		},
 		/** Settles with `work`, or with a `JobTimeoutError` once the timeout passes. */
 		run<T>(work: Promise<T>, onAbandoned: (error?: unknown) => void) {
-			if (timeout === undefined) return work
 			return new Promise<T>((resolve, reject) => {
 				work.then(resolve, reject)
 				timer = setTimeout(() => {
@@ -196,10 +211,10 @@ type Ending =
  */
 function createEndings() {
 	let ended: Ending | undefined
-	let chain: Promise<unknown> = Promise.resolve()
+	let chain: Promise<unknown> | undefined
 	return {
 		run<T>(work: () => Promise<T>): Promise<T> {
-			const result = chain.then(work, work)
+			const result = chain ? chain.then(work, work) : work()
 			chain = result.catch(() => {})
 			return result
 		},
@@ -207,10 +222,10 @@ function createEndings() {
 		end(ending: Ending) {
 			ended ??= ending
 		},
-		/** How the run ended, once in-flight endings settle. */
-		async settled() {
-			await chain
-			return ended
+		/** How the run ended, once in-flight endings settle (sync when unused). */
+		settled(): Ending | undefined | Promise<Ending | undefined> {
+			if (!chain) return ended
+			return chain.then(() => ended)
 		}
 	}
 }
@@ -245,6 +260,9 @@ function createWaitBackend(
 					count: inputs.length,
 					timeout: options?.timeout,
 					suspended: ended !== undefined,
+					mayHaveKey:
+						queue.deriveJobOptions !== undefined ||
+						queue.cronOptions?.jobKey !== undefined,
 					prepare: () =>
 						batch
 							? prepareJobs(queue.name, inputs)
@@ -268,7 +286,7 @@ function createJobContext(
 	hooks: BetterWorkerHooks,
 	runtime: TaskListRuntime,
 	cron: JobContext['cron'],
-	rawPayload: unknown,
+	envelope: PayloadEnvelope | undefined,
 	attempt: Attempt,
 	progress: ProgressRunner,
 	endings: Endings,
@@ -322,9 +340,7 @@ function createJobContext(
 				helpers,
 				schema: runtime.schema,
 				jobId,
-				rawPayload: isPayloadEnvelope(rawPayload)
-					? rawPayload
-					: injectTraceContext(undefined, null)
+				rawPayload: envelope ?? EMPTY_ENVELOPE
 			}),
 			span,
 			assertActive: attempt.assertActive,
@@ -347,14 +363,15 @@ function createContinue(
 		if (called) throw new Error('ctx.continue() was already called')
 		called = true
 		const runAt = parseContinueRunAt(options)
-		const { traceparent } = injectTraceContext(undefined, runtime.otel)
+		const traceparent = resolveValidTraceparent(runtime.otel)
 		const id = await endings.run(async () => {
 			if (endings.current())
 				throw new Error(
 					'ctx.continue() cannot run after a wait suspended this run; do not catch its rejection'
 				)
 			// The continuation receives the latest value, so a lagging write does not matter.
-			await progress.close(false).catch(() => {})
+			const closing = progress.closeFast(false)
+			if (closing) await closing.catch(() => {})
 			const jobId = await continueJob(
 				helpers,
 				runtime.schema,
@@ -366,10 +383,11 @@ function createContinue(
 			endings.end({ kind: 'continued', jobId })
 			return jobId
 		})
-		span.setAttributes({
-			'graphile.continued': true,
-			'graphile.continuation_job_id': id
-		})
+		if (runtime.otel)
+			span.setAttributes({
+				'graphile.continued': true,
+				'graphile.continuation_job_id': id
+			})
 		throw new JobContinuedSignal()
 	}
 }
@@ -392,7 +410,7 @@ type ExecuteTaskOptions = {
 	extraAttributes?: Record<string, string | number>
 	runtime: TaskListRuntime
 	timeout: number | undefined
-	progressSchema?: z.ZodType | undefined
+	progressSchema?: ZodParserSchema | undefined
 	/** The queue's own `onPermanentFailure`; init runs have none. */
 	onPermanentFailure?: QueueFailureHandler<unknown> | undefined
 	retryDelays?: readonly number[] | undefined
@@ -421,18 +439,20 @@ async function executeTask(options: ExecuteTaskOptions) {
 		retryDelays
 	} = options
 	const jobId = String(helpers.job.id)
-	const spanName = `job: ${queueName}`
-	const { link, cleanPayload } = isPayloadEnvelope(payload)
-		? extractProducerLink(payload)
+	const envelope = isPayloadEnvelope(payload) ? payload : undefined
+	const { link, cleanPayload } = envelope
+		? extractProducerLinkFromEnvelope(envelope)
 		: { link: null, cleanPayload: undefined }
-	const cron = extractCronMeta(payload)
-	const statusCodes = otelStatusCodes(runtime.otel)
+	const cron = envelope ? extractCronMetaFromEnvelope(envelope) : undefined
+	const hasOtel = Boolean(runtime.otel)
+	const statusCodes = hasOtel ? otelStatusCodes(runtime.otel) : undefined
 	const attributes = resolveJobAttributes(
 		runtime.hooks,
 		queueName,
 		cleanPayload
 	)
-	await runtime.heartbeatReady?.()
+	const ready = runtime.heartbeatReady?.()
+	if (ready) await ready
 	const running: RunningJob = {
 		event: {
 			queue: queueName,
@@ -448,40 +468,48 @@ async function executeTask(options: ExecuteTaskOptions) {
 
 	const suspended = await withActiveSpan(
 		'graphile-worker',
-		spanName,
-		compact({ kind: 'consumer' as const, links: link ? [link] : undefined }),
+		hasOtel ? `job: ${queueName}` : '',
+		link ? { kind: 'consumer', links: [link] } : { kind: 'consumer' },
 		async (span) => {
 			const startTime = Date.now()
 			// Hand-built helpers (tests, adapters) may leave run_at out.
-			const runAt = helpers.job.run_at as Date | undefined
+			const runAt = helpers.job.run_at as Date | string | undefined
 			const waitMs = runAt
-				? Math.max(0, startTime - new Date(runAt).getTime())
+				? Math.max(
+						0,
+						startTime -
+							(runAt instanceof Date
+								? runAt.getTime()
+								: new Date(runAt).getTime())
+					)
 				: 0
 			runtime.running?.set(jobId, running)
 
-			span.setAttributes({
-				'messaging.system': 'graphile-worker',
-				'messaging.destination.name': queueName,
-				'messaging.message.id': jobId,
-				'messaging.operation': operation,
-				'graphile.queue': queueName,
-				'graphile.job_id': jobId,
-				'graphile.task_identifier': helpers.job.task_identifier,
-				'graphile.attempts': helpers.job.attempts,
-				'graphile.max_attempts': helpers.job.max_attempts,
-				'graphile.wait_ms': waitMs,
-				...extraAttributes,
-				...attributes
-			})
+			if (hasOtel) {
+				span.setAttributes({
+					'messaging.system': 'graphile-worker',
+					'messaging.destination.name': queueName,
+					'messaging.message.id': jobId,
+					'messaging.operation': operation,
+					'graphile.queue': queueName,
+					'graphile.job_id': jobId,
+					'graphile.task_identifier': helpers.job.task_identifier,
+					'graphile.attempts': helpers.job.attempts,
+					'graphile.max_attempts': helpers.job.max_attempts,
+					'graphile.wait_ms': waitMs,
+					...extraAttributes,
+					...attributes
+				})
 
-			if (link) {
-				span.setAttribute('messaging.producer.trace_id', link.context.traceId)
-				span.setAttribute('messaging.producer.span_id', link.context.spanId)
+				if (link) {
+					span.setAttribute('messaging.producer.trace_id', link.context.traceId)
+					span.setAttribute('messaging.producer.span_id', link.context.spanId)
+				}
 			}
 
 			const attempt = createAttempt(helpers.abortSignal, timeout)
 			const progress = createProgressRunner({
-				initial: isPayloadEnvelope(payload) ? payload.progress : undefined,
+				initial: envelope?.progress,
 				schema: progressSchema,
 				write: (value) => writeProgress(helpers, runtime.schema, jobId, value)
 			})
@@ -494,14 +522,14 @@ async function executeTask(options: ExecuteTaskOptions) {
 				runtime.hooks,
 				runtime,
 				cron,
-				payload,
+				envelope,
 				attempt,
 				progress,
 				endings,
 				attributes
 			)
 			// Set by the wait that enqueued this job: report its final state to the parent.
-			const waited = isPayloadEnvelope(payload) && payload.waited === true
+			const waited = envelope?.waited === true
 			let status: 'success' | 'failed' = 'success'
 			let errorType: string | undefined
 			let errorMessage: string | undefined
@@ -513,10 +541,10 @@ async function executeTask(options: ExecuteTaskOptions) {
 			// notification when its lane frees, so the lane's next job would wait a poll.
 			// Completing it here frees the lane before the worker fetches again.
 			const lane = helpers.job.job_queue_id != null
-			const settle = async (
+			const settle = (
 				settled: ChildReport,
 				row: Parameters<typeof settleLockedJob>[2]['row']
-			) => {
+			): Promise<boolean> | boolean => {
 				// Otherwise Graphile completes or fails the job itself.
 				if (
 					!runtime.jobOutcomes &&
@@ -536,11 +564,11 @@ async function executeTask(options: ExecuteTaskOptions) {
 			}
 
 			try {
-				assertPayloadEnvelope(payload)
+				if (!envelope) assertPayloadEnvelope(payload)
 				let output: JsonValue | undefined
 				try {
 					output = await attempt.run(executor(ctx, cleanPayload), (error) => {
-						const attributes: LogAttributes = {
+						const logAttrs: LogAttributes = {
 							event: 'job.timed_out_handler_settled',
 							queue: queueName,
 							job_id: jobId,
@@ -550,17 +578,22 @@ async function executeTask(options: ExecuteTaskOptions) {
 						if (error !== undefined) {
 							const message =
 								error instanceof Error ? error.message : String(error)
-							attributes.error_message = message.slice(
+							logAttrs.error_message = message.slice(
 								0,
 								LOGGED_ERROR_MESSAGE_LIMIT
 							)
 						}
-						ctx.logger.warn('job.timed_out_handler_settled', attributes)
+						ctx.logger.warn('job.timed_out_handler_settled', logAttrs)
 					})
 				} catch (error) {
 					// A committed ending decides the run, even against a timeout or an error
 					// the handler threw after catching its signal.
-					if (!(await endings.settled())) throw error
+					const settledEnding = endings.settled()
+					const resolvedEnding =
+						settledEnding instanceof Promise
+							? await settledEnding
+							: settledEnding
+					if (!resolvedEnding) throw error
 					// The signal itself, or a timeout that raced the ending, is not news.
 					const isEndingOrRace =
 						error instanceof JobContinuedSignal ||
@@ -574,57 +607,69 @@ async function executeTask(options: ExecuteTaskOptions) {
 						})
 				}
 				// Also when the handler caught its signal: the ending is already committed.
-				const ending = await endings.settled()
+				const maybeEnding = endings.settled()
+				const ending =
+					maybeEnding instanceof Promise ? await maybeEnding : maybeEnding
 				continued = ending?.kind === 'continued'
 				if (ending?.kind === 'waiting') {
 					suspended = new JobSuspendedSignal(ending.waitId)
 					// The job keeps its row, so the resumed run reads the latest value.
-					await progress.close(true).catch(() => {})
-					span.setAttributes({ 'graphile.waiting': true })
-					span.setStatus({ code: statusCodes.OK })
+					const closing = progress.closeFast(true)
+					if (closing) await closing.catch(() => {})
+					if (hasOtel) {
+						span.setAttributes({ 'graphile.waiting': true })
+						span.setStatus({ code: statusCodes!.OK })
+					}
 					return suspended
 				}
 				// Graphile deletes completed jobs, progress included.
-				await progress.close(false).catch(() => {})
+				const closing = progress.closeFast(false)
+				if (closing) await closing.catch(() => {})
 				// Like a checkpoint, a completion that cannot be recorded fails the attempt.
-				if (
-					!continued &&
-					!(await settle(
-						{ ok: true, ...(output === undefined ? {} : { output }) },
+				if (!continued) {
+					const settled = settle(
+						output === undefined ? { ok: true } : { ok: true, output },
 						'delete'
-					))
-				)
-					throw new StepPersistenceError(jobId)
+					)
+					if (settled instanceof Promise ? !(await settled) : !settled)
+						throw new StepPersistenceError(jobId)
+				}
 
 				const durationMs = Date.now() - startTime
-				span.setAttributes({ 'graphile.duration_ms': durationMs })
-				span.setStatus({ code: statusCodes.OK })
+				if (hasOtel) {
+					span.setAttributes({ 'graphile.duration_ms': durationMs })
+					span.setStatus({ code: statusCodes!.OK })
+				}
 
-				runtime.completedJobs.add({
-					id: jobId,
-					queue: queueName,
-					payload: cleanPayload,
-					status: 'completed',
-					attempts: helpers.job.attempts,
-					maxAttempts: helpers.job.max_attempts,
-					createdAt: helpers.job.created_at.toISOString(),
-					completedAt: new Date().toISOString(),
-					durationMs,
-					error: null
-				})
+				if (runtime.completedJobs.enabled !== false) {
+					runtime.completedJobs.add({
+						id: jobId,
+						queue: queueName,
+						payload: cleanPayload,
+						status: 'completed',
+						attempts: helpers.job.attempts,
+						maxAttempts: helpers.job.max_attempts,
+						createdAt: helpers.job.created_at.toISOString(),
+						completedAt: new Date().toISOString(),
+						durationMs,
+						error: null
+					})
+				}
 			} catch (error) {
 				status = 'failed'
 				// Retries read the latest progress, such as a retry budget.
-				await progress.close(true).catch((progressError: unknown) => {
-					ctx.logger.warn('job.progress.write_failed', {
-						event: 'job.progress.write_failed',
-						job_id: jobId,
-						error_message: String(progressError).slice(
-							0,
-							LOGGED_ERROR_MESSAGE_LIMIT
-						)
+				const closing = progress.closeFast(true)
+				if (closing)
+					await closing.catch((progressError: unknown) => {
+						ctx.logger.warn('job.progress.write_failed', {
+							event: 'job.progress.write_failed',
+							job_id: jobId,
+							error_message: String(progressError).slice(
+								0,
+								LOGGED_ERROR_MESSAGE_LIMIT
+							)
+						})
 					})
-				})
 				const durationMs = Date.now() - startTime
 				// RetryAtError only carries scheduling; report what actually went wrong.
 				const reported =
@@ -635,14 +680,16 @@ async function executeTask(options: ExecuteTaskOptions) {
 					reported instanceof Error ? reported.message : String(reported)
 				errorType = reported instanceof Error ? reported.name : 'Unknown'
 
-				span.setStatus({ code: statusCodes.ERROR, message: errorMessage })
-				span.recordException(
-					reported instanceof Error ? reported : new Error(String(reported))
-				)
-				span.setAttributes({
-					'graphile.duration_ms': durationMs,
-					'error.type': errorType
-				})
+				if (hasOtel) {
+					span.setStatus({ code: statusCodes!.ERROR, message: errorMessage })
+					span.recordException(
+						reported instanceof Error ? reported : new Error(String(reported))
+					)
+					span.setAttributes({
+						'graphile.duration_ms': durationMs,
+						'error.type': errorType
+					})
+				}
 
 				permanent =
 					isNonRetriable(error) ||
@@ -661,18 +708,20 @@ async function executeTask(options: ExecuteTaskOptions) {
 							}
 						)
 					}
-					runtime.completedJobs.add({
-						id: jobId,
-						queue: queueName,
-						payload: cleanPayload,
-						status: 'failed',
-						attempts: helpers.job.attempts,
-						maxAttempts: helpers.job.max_attempts,
-						createdAt: helpers.job.created_at.toISOString(),
-						completedAt: new Date().toISOString(),
-						durationMs,
-						error: errorMessage
-					})
+					if (runtime.completedJobs.enabled !== false) {
+						runtime.completedJobs.add({
+							id: jobId,
+							queue: queueName,
+							payload: cleanPayload,
+							status: 'failed',
+							attempts: helpers.job.attempts,
+							maxAttempts: helpers.job.max_attempts,
+							createdAt: helpers.job.created_at.toISOString(),
+							completedAt: new Date().toISOString(),
+							durationMs,
+							error: errorMessage
+						})
+					}
 				}
 
 				const failure: ChildReport = {
@@ -713,9 +762,8 @@ async function executeTask(options: ExecuteTaskOptions) {
 				// The job row stays (or Graphile deletes it on discard), so these writes are
 				// best effort; the wait sweep reports a failed child whose report was lost.
 				if (permanent)
-					await settle(
-						failure,
-						isNonRetriable(error) ? 'delete' : 'keep'
+					await Promise.resolve(
+						settle(failure, isNonRetriable(error) ? 'delete' : 'keep')
 					).catch((recordError) =>
 						ctx.logger.error('job.outcome.failed', {
 							queue: queueName,
@@ -732,23 +780,25 @@ async function executeTask(options: ExecuteTaskOptions) {
 					runtime.running.delete(jobId)
 				const durationMs = Date.now() - startTime
 				const permanentlyFailed = status === 'failed' && permanent
-				await observe(runtime.hooks.onJobFinished, {
-					queue: queueName,
-					status,
-					durationMs,
-					permanentlyFailed,
-					jobId,
-					operation,
-					attempt: helpers.job.attempts,
-					maxAttempts: helpers.job.max_attempts,
-					waitMs,
-					...(attributes ? { attributes } : {}),
-					errorType,
-					errorMessage,
-					...(retryAt ? { retryAt } : {}),
-					...(continued ? { continued } : {}),
-					...(suspended ? { waiting: true } : {})
-				})
+				if (runtime.hooks.onJobFinished) {
+					await observe(runtime.hooks.onJobFinished, {
+						queue: queueName,
+						status,
+						durationMs,
+						permanentlyFailed,
+						jobId,
+						operation,
+						attempt: helpers.job.attempts,
+						maxAttempts: helpers.job.max_attempts,
+						waitMs,
+						...(attributes ? { attributes } : {}),
+						errorType,
+						errorMessage,
+						...(retryAt ? { retryAt } : {}),
+						...(continued ? { continued } : {}),
+						...(suspended ? { waiting: true } : {})
+					})
+				}
 				const level = status === 'success' ? 'info' : 'error'
 				ctx.logger[level]('job.completed', {
 					event: 'job.completed',
@@ -777,11 +827,12 @@ async function executeTask(options: ExecuteTaskOptions) {
 	// Graphile's failure update unlocks the job and its lane and keeps the row, where a
 	// successful return would delete it.
 	if (suspended) throw suspended
-	// The lane is free now; a worker with prefetched jobs or idle slots fetches again.
-	if (helpers.job.job_queue_id != null) runtime.nudge?.()
+	// Only needed when Graphile's localQueue is active (its fetch timer may be sleeping);
+	// direct workers immediately call doNext() after this task returns.
+	if (helpers.job.job_queue_id != null && runtime.nudge) runtime.nudge()
 }
 
-export function buildTaskList<TQueues extends readonly QueueContract[]>(
+export function buildTaskList<TQueues extends readonly AnyQueueContract[]>(
 	queues: readonly NormalizedQueue[],
 	runtime: TaskListRuntime<TQueues>
 ): TaskList {
@@ -792,10 +843,40 @@ export function buildTaskList<TQueues extends readonly QueueContract[]>(
 		const q = queue
 		const timeout =
 			q.timeout === false ? undefined : (q.timeout ?? runtime.defaultTimeout)
+		const progressSchema = q.progressSchema as ZodParserSchema | undefined
 		if (q.initFn) {
 			const initFn = q.initFn
 			const processingTaskName = q.name
 			const cronInitTaskName = `${q.name}${CRON_INIT_SUFFIX}`
+			const initExtraAttributes = {
+				'graphile.target_queue': processingTaskName
+			}
+			const initExecutor: TaskExecutorFn = async (ctx) => {
+				const items = await initFn(ctx)
+
+				ctx.logger.info('Init function returned items', {
+					count: items.length
+				})
+				ctx.span.setAttribute('graphile.init_items_count', items.length)
+
+				if (items.length > 0) {
+					const jobIds = await ctx.createJobs(processingTaskName, items, {
+						validateOnEnqueue: true
+					})
+					ctx.logger.info('Enqueued items for processing', {
+						jobCount: jobIds.length
+					})
+				}
+				// Initializers are never waited on, so they have no output.
+				return undefined
+			}
+			const processExecutor: TaskExecutorFn = async (ctx, cleanPayload) => {
+				const parsed = parseQueuePayloadSyncOrAsync(q, cleanPayload)
+				const validatedPayload =
+					parsed instanceof Promise ? await parsed : parsed
+				const result = await q.processFn(validatedPayload, ctx)
+				return q.outputSchema ? encodeQueueOutput(q, result) : undefined
+			}
 
 			taskList[cronInitTaskName] = (payload, helpers) =>
 				executeTask({
@@ -803,28 +884,10 @@ export function buildTaskList<TQueues extends readonly QueueContract[]>(
 					helpers,
 					payload,
 					operation: 'init',
-					extraAttributes: { 'graphile.target_queue': processingTaskName },
+					extraAttributes: initExtraAttributes,
 					runtime: erasedRuntime,
 					timeout,
-					executor: async (ctx, _cleanPayload) => {
-						const items = await initFn(ctx)
-
-						ctx.logger.info('Init function returned items', {
-							count: items.length
-						})
-						ctx.span.setAttribute('graphile.init_items_count', items.length)
-
-						if (items.length > 0) {
-							const jobIds = await ctx.createJobs(processingTaskName, items, {
-								validateOnEnqueue: true
-							})
-							ctx.logger.info('Enqueued items for processing', {
-								jobCount: jobIds.length
-							})
-						}
-						// Initializers are never waited on, so they have no output.
-						return undefined
-					}
+					executor: initExecutor
 				})
 
 			taskList[processingTaskName] = (payload, helpers) =>
@@ -835,18 +898,24 @@ export function buildTaskList<TQueues extends readonly QueueContract[]>(
 					operation: 'process',
 					runtime: erasedRuntime,
 					timeout,
-					progressSchema: q.progressSchema,
+					progressSchema,
 					onPermanentFailure: q.onPermanentFailure,
 					retryDelays: q.retryDelays,
-					executor: async (ctx, cleanPayload) => {
-						const validatedPayload = await parseQueuePayload(q, cleanPayload)
-						return encodeQueueOutput(
-							q,
-							await q.processFn(validatedPayload, ctx)
-						)
-					}
+					executor: processExecutor
 				})
 		} else {
+			const hasInput = q.inputSchema !== undefined
+			const hasOutput = q.outputSchema !== undefined
+			const processExecutor: TaskExecutorFn = async (ctx, cleanPayload) => {
+				let validatedPayload: unknown
+				if (hasInput) {
+					const parsed = parseQueuePayloadSyncOrAsync(q, cleanPayload)
+					validatedPayload = parsed instanceof Promise ? await parsed : parsed
+				}
+				const result = await q.processFn(validatedPayload, ctx)
+				return hasOutput ? encodeQueueOutput(q, result) : undefined
+			}
+
 			taskList[q.name] = (payload, helpers) =>
 				executeTask({
 					queueName: q.name,
@@ -855,18 +924,10 @@ export function buildTaskList<TQueues extends readonly QueueContract[]>(
 					operation: 'process',
 					runtime: erasedRuntime,
 					timeout,
-					progressSchema: q.progressSchema,
+					progressSchema,
 					onPermanentFailure: q.onPermanentFailure,
 					retryDelays: q.retryDelays,
-					executor: async (ctx, cleanPayload) => {
-						const validatedPayload = q.inputSchema
-							? await parseQueuePayload(q, cleanPayload)
-							: undefined
-						return encodeQueueOutput(
-							q,
-							await q.processFn(validatedPayload, ctx)
-						)
-					}
+					executor: processExecutor
 				})
 		}
 	}
@@ -874,14 +935,16 @@ export function buildTaskList<TQueues extends readonly QueueContract[]>(
 	return taskList
 }
 
-function cronMatches(cron: QueueContract['cron']): Array<string | CronMatcher> {
+function cronMatches(
+	cron: AnyQueueContract['cron']
+): Array<string | CronMatcher> {
 	if (cron === undefined) return []
 	if (typeof cron === 'string' || typeof cron === 'function') return [cron]
 	return [...cron]
 }
 
 export function buildCronItems(
-	queues: readonly QueueContract[],
+	queues: readonly AnyQueueContract[],
 	defaultMaxAttempts = DEFAULT_GRAPHILE_JOB_MAX_ATTEMPTS
 ): CronItem[] {
 	const cronItems: CronItem[] = []
@@ -905,7 +968,7 @@ export function buildCronItems(
 			cronItems.push({
 				task: taskName,
 				match,
-				payload: injectTraceContext(undefined, null),
+				payload: wrapEnvelope(undefined),
 				identifier,
 				options: compact({
 					maxAttempts:
@@ -941,7 +1004,7 @@ function formatTimeout(ms: number | undefined): string {
 }
 
 export function logRegisteredQueues(
-	queues: readonly QueueContract[],
+	queues: readonly AnyQueueContract[],
 	logger: JobLogger,
 	defaultTimeout?: number
 ): void {
@@ -1034,18 +1097,50 @@ function withDurableCompletion(
  * Graphile's fetch locks every available lane with `FOR UPDATE SKIP LOCKED`, and every
  * worker on the database wakes on each insert. One that locked a lane for its own fetch
  * hides the lane's job from the others until its next poll; fetching once more just after
- * the notification finds it.
+ * the notification finds it. Bursts coalesce onto one active timer per runner so a wave
+ * of inserts cannot pile up timers or leak past stop().
  */
-function secondLookListener(delayMs: number | undefined) {
+function createSecondLook(delayMs: number | undefined) {
 	if (delayMs === undefined) return undefined
-	return ({
-		workerPool,
-		message
-	}: WorkerEventMap['pool:listen:notification']) => {
-		if (message.channel !== 'jobs:insert') return
-		setTimeout(() => {
-			if (workerPool._active && !workerPool._shuttingDown) workerPool.nudge(1)
-		}, delayMs).unref()
+	let timer: ReturnType<typeof setTimeout> | undefined
+	let pool: WorkerPool | undefined
+	let scheduledAt = 0
+	let lastNotifyAt = 0
+	const fire = () => {
+		timer = undefined
+		if (!pool?._active || pool._shuttingDown) return
+		const now = Date.now()
+		const latest = lastNotifyAt
+		const prevScheduled = scheduledAt
+		pool.nudge(1)
+		// If newer notifications arrived after this timer was armed, schedule one trailing check.
+		if (latest > prevScheduled) {
+			const remaining = Math.max(0, latest + delayMs - now)
+			scheduledAt = now
+			lastNotifyAt = now
+			timer = setTimeout(fire, remaining)
+			timer.unref()
+		}
+	}
+	return {
+		listener({
+			workerPool,
+			message
+		}: WorkerEventMap['pool:listen:notification']) {
+			if (message.channel !== 'jobs:insert') return
+			const now = Date.now()
+			pool = workerPool
+			lastNotifyAt = now
+			if (timer) return
+			scheduledAt = now
+			timer = setTimeout(fire, delayMs)
+			timer.unref()
+		},
+		cancel() {
+			clearTimeout(timer)
+			timer = undefined
+			pool = undefined
+		}
 	}
 }
 
@@ -1071,8 +1166,8 @@ export async function startRunner(options: {
 	 * claimed. It is stopped once the pool has finished, including a graceful drain.
 	 */
 	maintain?: ((poolId: string) => { stop(): Promise<void> }) | undefined
-	/** Receives a function that makes this runner's pool fetch again. */
-	onNudge?: ((nudge: () => void) => void) | undefined
+	/** Receives a function that makes this runner's pool fetch again, or undefined when unnecessary. */
+	onNudge?: ((nudge: (() => void) | undefined) => void) | undefined
 	secondLookOnNotify?: number | undefined
 	/** Names the pool runner in a `WorkerStoppedError`. */
 	runnerName?: string | undefined
@@ -1101,15 +1196,22 @@ export async function startRunner(options: {
 		const pool = event.workerPool
 		workerPool = pool
 		maintenance = maintain?.(pool.id)
-		options.onNudge?.(() => {
-			setTimeout(() => {
-				if (pool._active && !pool._shuttingDown) pool.nudge(1)
-			}, 0).unref()
-		})
+		// Direct workers call doNext() synchronously after a task returns; only Graphile's
+		// localQueue can be sleeping on its fetchTimer and benefit from an explicit nudge.
+		const localQueueSize = event.ctx.resolvedPreset.worker.localQueue?.size ?? 0
+		options.onNudge?.(
+			localQueueSize >= 1
+				? () => {
+						setTimeout(() => {
+							if (pool._active && !pool._shuttingDown) pool.nudge(1)
+						}, 0).unref()
+					}
+				: undefined
+		)
 	}
 	events.on('pool:create', onCreate)
-	const secondLook = secondLookListener(options.secondLookOnNotify)
-	if (secondLook) events.on('pool:listen:notification', secondLook)
+	const secondLook = createSecondLook(options.secondLookOnNotify)
+	if (secondLook) events.on('pool:listen:notification', secondLook.listener)
 	// Graphile shuts its pool down on errors it cannot recover from (a failed job
 	// completion, a local queue that cannot return its jobs) and then resolves the
 	// runner's promise as if it had been asked to stop.
@@ -1123,7 +1225,10 @@ export async function startRunner(options: {
 		cause ??= new Error(message)
 	}
 	const detach = () => {
-		if (secondLook) events.off('pool:listen:notification', secondLook)
+		if (secondLook) {
+			secondLook.cancel()
+			events.off('pool:listen:notification', secondLook.listener)
+		}
 		events.off('pool:fatalError', onFatalError)
 		events.off('pool:gracefulShutdown', onShutdown)
 		events.off('pool:forcefulShutdown', onShutdown)

@@ -7,7 +7,7 @@ import {
 	type SharedWorkerOptions,
 	type WorkerRunnerOptions
 } from './create-better-worker.js'
-import type { QueueContract } from './queue.js'
+import type { AnyQueueContract } from './queue.js'
 import { createMaintenance } from './maintenance.js'
 import {
 	resolveDatabaseProbe,
@@ -29,12 +29,12 @@ type RunnerOf<Q, TDefault extends string> = Q extends {
  * runner, queues without one use it.
  */
 export type RunnerName<
-	TQueues extends readonly QueueContract[],
+	TQueues extends readonly AnyQueueContract[],
 	TDefault extends string = never
 > = TQueues[number] extends infer Q ? RunnerOf<Q, TDefault> : never
 
 export type BetterWorkerPoolOptions<
-	TQueues extends readonly QueueContract[],
+	TQueues extends readonly AnyQueueContract[],
 	TDefault extends string = never
 > = SharedWorkerOptions<TQueues> &
 	QueueRegistration<TQueues> & {
@@ -61,7 +61,7 @@ export type BetterWorkerPoolOptions<
  * Enqueueing, admin and history cover every queue; lifecycle methods apply to all runners.
  */
 export type BetterWorkerPool<
-	TQueues extends readonly QueueContract[],
+	TQueues extends readonly AnyQueueContract[],
 	TDefault extends string = never
 > = Omit<BetterWorker<TQueues>, 'buildTaskList' | 'buildCronItems'> & {
 	readonly runners: {
@@ -119,7 +119,7 @@ export function pgPoolSize(
 }
 
 export function createBetterWorkerPool<
-	const TQueues extends readonly QueueContract[],
+	const TQueues extends readonly AnyQueueContract[],
 	const TDefault extends string = never
 >(
 	options: BetterWorkerPoolOptions<TQueues, TDefault>
@@ -133,6 +133,7 @@ export function createBetterWorkerPool<
 
 	const completedJobs = resolveCompletedJobsStore(options.completedJobs)
 	const maintenance = createMaintenance()
+	const tablesState: { prepared?: Promise<boolean> | undefined } = {}
 	// The registration union stays generic here; each runner gets the caller's options.
 	const create = (runner?: string, queues?: string[]) =>
 		createWorker<TQueues>(
@@ -143,7 +144,8 @@ export function createBetterWorkerPool<
 			completedJobs,
 			runner,
 			maintenance,
-			queues
+			queues,
+			tablesState
 		)
 	const workers = Object.fromEntries(
 		[...assigned].map(([name, queues]) => [name, create(name, queues)])

@@ -10,13 +10,19 @@ import {
 	getQueueType,
 	isCronQueue,
 	resolveSerialQueueName,
+	type AnyQueueContract,
 	type DerivedJobOptions,
-	type QueueContract
+	type ZodParserSchema
 } from './queue.js'
 import { JobValidationError, UnknownQueueError } from './errors.js'
 import type { BetterWorkerHooks, JobSpan } from './hooks.js'
 import type { BatchJobOptions, JobOptions } from './job-options.js'
-import { injectTraceContext, isPlainObject } from './payload.js'
+import {
+	injectTraceContext,
+	isPlainObject,
+	resolveValidTraceparent,
+	wrapEnvelope
+} from './payload.js'
 import {
 	getOtel,
 	otelStatusCodes,
@@ -24,7 +30,13 @@ import {
 	type OtelApi
 } from './otel.js'
 import { observe } from './observers.js'
-import { assertInteger, assertJsonValue, parseDuration } from './validation.js'
+import {
+	assertInteger,
+	cloneJsonValue,
+	parseDuration,
+	safeParseSchema,
+	type SchemaParseResult
+} from './validation.js'
 import type {
 	CreateJobFn,
 	CreateJobsFn,
@@ -59,7 +71,7 @@ type EnqueueSpec = TaskSpec &
  */
 export type PayloadMode = 'strict' | 'json-compat'
 
-export type BindCreateJobOptions<T extends readonly QueueContract[]> = {
+export type BindCreateJobOptions<T extends readonly AnyQueueContract[]> = {
 	queues: T
 	enqueue: EnqueueAdapter
 	hooks?: BetterWorkerHooks
@@ -99,17 +111,15 @@ function skippedJob(queue: string): PreparedJob {
 	}
 }
 
-export async function parseQueuePayload(
-	queue: QueueContract,
-	data: unknown,
+function unwrapSchemaParse(
+	queueName: string,
+	result: SchemaParseResult,
 	index?: number
-): Promise<unknown> {
-	if (!queue.inputSchema) return undefined
-	const result = await queue.inputSchema.safeParseAsync(data)
+): unknown {
 	if (!result.success)
 		throw new JobValidationError(
-			queue.name,
-			result.error.issues.map((issue) => ({
+			queueName,
+			result.error!.issues.map((issue) => ({
 				path: index === undefined ? issue.path : [index, ...issue.path],
 				message: issue.message
 			}))
@@ -117,8 +127,31 @@ export async function parseQueuePayload(
 	return result.data
 }
 
+/** Sync-first payload validation; returns a Promise only for async Zod schemas. */
+export function parseQueuePayloadSyncOrAsync(
+	queue: AnyQueueContract,
+	data: unknown,
+	index?: number
+): unknown {
+	if (!queue.inputSchema) return undefined
+	const result = safeParseSchema(queue.inputSchema as ZodParserSchema, data)
+	if (result instanceof Promise)
+		return result.then((resolved) =>
+			unwrapSchemaParse(queue.name, resolved, index)
+		)
+	return unwrapSchemaParse(queue.name, result, index)
+}
+
+export async function parseQueuePayload(
+	queue: AnyQueueContract,
+	data: unknown,
+	index?: number
+): Promise<unknown> {
+	return parseQueuePayloadSyncOrAsync(queue, data, index)
+}
+
 function deriveOptions(
-	queue: QueueContract,
+	queue: AnyQueueContract,
 	input: unknown
 ): DerivedJobOptions | undefined {
 	const derived = queue.deriveJobOptions?.(input as never)
@@ -175,7 +208,7 @@ function withBatchKeyMode(
 }
 
 export function resolveEnqueueSpec(
-	queue: QueueContract,
+	queue: AnyQueueContract,
 	explicit: JobOptions | undefined,
 	defaultMaxAttempts: number,
 	cron = false,
@@ -234,7 +267,7 @@ export function resolveEnqueueSpec(
 	})
 }
 
-export function bindCreateJob<const T extends readonly QueueContract[]>(
+export function bindCreateJob<const T extends readonly AnyQueueContract[]>(
 	options: BindCreateJobOptions<T>
 ) {
 	assertUniqueQueueNames(options.queues)
@@ -282,24 +315,22 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 		if (!queue) throw new UnknownQueueError(name, [...registry.keys()])
 		return queue
 	}
-	async function prepare(
-		queue: QueueContract,
+	function prepareSyncOrAsync(
+		queue: AnyQueueContract,
 		data: unknown,
-		jobOptions?: JobOptions,
+		validate: boolean,
 		index?: number
-	) {
+	): unknown {
 		// Validate the wire input; transforms are applied again by the consumer. The
 		// snapshot also fixes the value at call time: a caller that reuses and mutates one
 		// object across concurrent enqueues still stores each value it passed.
-		let snapshot: unknown
-		if (payloadMode === 'json-compat') snapshot = toJsonCompat(data)
-		else {
-			assertJsonValue(data, true)
-			snapshot =
-				data === undefined ? undefined : JSON.parse(JSON.stringify(data))
-		}
-		if (jobOptions?.validateOnEnqueue ?? options.validateOnEnqueue ?? true)
-			await parseQueuePayload(queue, snapshot, index)
+		const snapshot =
+			payloadMode === 'json-compat'
+				? toJsonCompat(data)
+				: cloneJsonValue(data, true)
+		if (!validate) return snapshot
+		const parsed = parseQueuePayloadSyncOrAsync(queue, snapshot, index)
+		if (parsed instanceof Promise) return parsed.then(() => snapshot)
 		return snapshot
 	}
 	async function observed<R>(
@@ -309,14 +340,16 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 		try {
 			return await operation()
 		} catch (error) {
-			await observe(hooks.onEnqueueFail, { queue: name, error })
+			if (hooks.onEnqueueFail)
+				await observe(hooks.onEnqueueFail, { queue: name, error })
 			throw error
 		}
 	}
-	async function producerSpan<R>(
+	function producerSpan<R>(
 		name: string,
-		fn: (span: JobSpan) => Promise<R>
+		fn: (span: JobSpan | null) => Promise<R>
 	): Promise<R> {
+		if (!api) return fn(null)
 		return withActiveSpan(
 			'worker',
 			name,
@@ -353,7 +386,15 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 		const task =
 			cron && type === 'cron-init' ? `${name}${CRON_INIT_SUFFIX}` : name
 		const noInput = cron || type === 'cron'
-		const payload = noInput ? undefined : await prepare(queue, data, jobOptions)
+		let payload: unknown
+		if (!noInput) {
+			const prepared = prepareSyncOrAsync(
+				queue,
+				data,
+				jobOptions?.validateOnEnqueue ?? options.validateOnEnqueue ?? true
+			)
+			payload = prepared instanceof Promise ? await prepared : prepared
+		}
 		const spec = resolveEnqueueSpec(
 			queue,
 			jobOptions,
@@ -384,19 +425,39 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 			throw new Error(
 				'createJobs cannot use jobKey, jobKeyMode or idempotencyKey; derive per-item keys with deriveJobOptions'
 			)
-		const specs: (AddJobsJobSpec & EnqueueSpec)[] = []
-		resolveEnqueueSpec(queue, jobOptions, defaultMaxAttempts)
-		const keys = new Map<string, number>()
+		const validate =
+			jobOptions?.validateOnEnqueue ?? options.validateOnEnqueue ?? true
+		const { jobKeyMode: baseKeyMode, ...baseSpec } = resolveEnqueueSpec(
+			queue,
+			jobOptions,
+			defaultMaxAttempts
+		)
+		const hasDerive = queue.deriveJobOptions !== undefined
+		const specs = new Array<AddJobsJobSpec & EnqueueSpec>(data.length)
+		let keys: Map<string, number> | undefined
 		let keyMode: string | undefined
-		for (const [index, item] of data.entries()) {
-			const payload = await prepare(queue, item, jobOptions, index)
-			const { jobKeyMode, ...spec } = resolveEnqueueSpec(
-				queue,
-				jobOptions,
-				defaultMaxAttempts,
-				false,
-				deriveOptions(queue, payload)
-			)
+		let idempotent = false
+		for (let index = 0; index < data.length; index++) {
+			const prepared = prepareSyncOrAsync(queue, data[index], validate, index)
+			const payload = prepared instanceof Promise ? await prepared : prepared
+			const derived = hasDerive ? deriveOptions(queue, payload) : undefined
+			let spec: Omit<EnqueueSpec, 'jobKeyMode'>
+			let jobKeyMode: JobKeyMode | undefined
+			if (derived === undefined) {
+				spec = baseSpec
+				jobKeyMode = baseKeyMode
+			} else {
+				const { jobKeyMode: derivedKeyMode, ...derivedSpec } =
+					resolveEnqueueSpec(
+						queue,
+						jobOptions,
+						defaultMaxAttempts,
+						false,
+						derived
+					)
+				spec = derivedSpec
+				jobKeyMode = derivedKeyMode
+			}
 			if (spec.jobKey !== undefined) {
 				// add_jobs has one preserve_run_at flag per call and no unsafe_dedupe.
 				const mode = jobKeyMode ?? 'replace'
@@ -405,6 +466,7 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 						`createJobs item ${index} uses jobKeyMode "${mode}"; a batch needs one of "replace" or "preserve_run_at" for every keyed item`
 					)
 				keyMode = mode
+				keys ??= new Map()
 				const first = keys.get(spec.jobKey)
 				if (first !== undefined)
 					throw new Error(
@@ -412,12 +474,13 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 					)
 				keys.set(spec.jobKey, index)
 			}
-			specs.push({ identifier: name, ...spec, payload })
+			if (spec.idempotencyKey !== undefined) idempotent = true
+			specs[index] = { identifier: name, ...spec, payload }
 		}
 		return {
 			specs,
 			preserveRunAt: keyMode === 'preserve_run_at',
-			idempotent: specs.some((spec) => spec.idempotencyKey !== undefined)
+			idempotent
 		}
 	}
 	async function enqueueOne(
@@ -428,7 +491,7 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 	): Promise<string | null> {
 		return observed(name, async () => {
 			if (hooks.shouldSkipEnqueue?.({ queue: name })) return null
-			await options.ready?.()
+			if (options.ready) await options.ready()
 			const { task, payload, spec } = await resolveOne(
 				name,
 				data,
@@ -436,7 +499,7 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 				cron
 			)
 			return producerSpan(`createJob: ${task}`, async (span) => {
-				span.setAttributes({
+				span?.setAttributes({
 					'job.queue': task,
 					'job.batch': false,
 					'job.max_attempts': spec.maxAttempts ?? defaultMaxAttempts
@@ -447,15 +510,16 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 						{ identifier: task, payload: traced, ...spec }
 					])
 					if (!job) throw new Error('Idempotent enqueue returned no job')
-					span.setAttributes({
+					span?.setAttributes({
 						'job.id': job.id,
 						'job.deduplicated': job.deduplicated
 					})
 					return job.id
 				}
 				const job = await options.enqueue.addJob(task, traced, spec)
-				span.setAttribute('job.id', String(job.id))
-				return String(job.id)
+				const id = String(job.id)
+				span?.setAttribute('job.id', id)
+				return id
 			})
 		})
 	}
@@ -466,39 +530,45 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 	): Promise<string[]> {
 		return observed(name, async () => {
 			if (hooks.shouldSkipEnqueue?.({ queue: name })) return []
-			await options.ready?.()
+			if (options.ready) await options.ready()
 			const { specs, preserveRunAt, idempotent } = await resolveMany(
 				name,
 				data,
 				jobOptions
 			)
 			return producerSpan(`createJobs: ${name}`, async (span) => {
-				span.setAttributes({
+				span?.setAttributes({
 					'job.queue': name,
 					'job.batch': true,
 					'job.batch_size': data.length
 				})
 				if (!specs.length) return []
-				const traced = specs.map((spec) => ({
-					...spec,
-					payload: injectTraceContext(spec.payload, api)
-				}))
+				const traceparent = resolveValidTraceparent(api)
+				for (let i = 0; i < specs.length; i++) {
+					const spec = specs[i]!
+					spec.payload = wrapEnvelope(spec.payload, traceparent)
+				}
 				let ids: string[]
 				if (idempotent) {
 					const jobs = await enqueueIdempotent(
-						withBatchKeyMode(traced, preserveRunAt)
+						withBatchKeyMode(specs, preserveRunAt)
 					)
 					ids = jobs.map((job) => job.id)
-					span.setAttribute(
-						'job.deduplicated_count',
-						jobs.filter((job) => job.deduplicated).length
-					)
+					if (span)
+						span.setAttribute(
+							'job.deduplicated_count',
+							jobs.filter((job) => job.deduplicated).length
+						)
+				} else if (options.enqueue.addJobIds) {
+					ids = [...(await options.enqueue.addJobIds(specs, preserveRunAt))]
 				} else {
-					const jobs = await options.enqueue.addJobs(traced, preserveRunAt)
+					const jobs = await options.enqueue.addJobs(specs, preserveRunAt)
 					ids = jobs.map((job) => String(job.id))
 				}
-				span.setAttribute('job.created_count', ids.length)
-				if (ids.length <= 50) span.setAttribute('job.ids', ids.join(','))
+				if (span) {
+					span.setAttribute('job.created_count', ids.length)
+					if (ids.length <= 50) span.setAttribute('job.ids', ids.join(','))
+				}
 				return ids
 			})
 		})
@@ -511,7 +581,7 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 	): Promise<PreparedJob> {
 		return observed(name, async () => {
 			if (hooks.shouldSkipEnqueue?.({ queue: name })) return skippedJob(name)
-			await options.ready?.()
+			if (options.ready) await options.ready()
 			const { task, payload, spec } = await resolveOne(
 				name,
 				data,
@@ -520,7 +590,7 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 				defaultJobKeyMode
 			)
 			return producerSpan(`prepareJob: ${task}`, async (span) => {
-				span.setAttributes({ 'job.queue': task, 'job.batch': false })
+				span?.setAttributes({ 'job.queue': task, 'job.batch': false })
 				const traced = injectTraceContext(payload, api)
 				return {
 					queue: task,
@@ -542,7 +612,7 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 	): Promise<PreparedJob> {
 		return observed(name, async () => {
 			if (hooks.shouldSkipEnqueue?.({ queue: name })) return skippedJob(name)
-			await options.ready?.()
+			if (options.ready) await options.ready()
 			const { specs, preserveRunAt, idempotent } = await resolveMany(
 				name,
 				data,
@@ -550,15 +620,16 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 			)
 			if (!specs.length) return { ...skippedJob(name), skipped: false }
 			return producerSpan(`prepareJobs: ${name}`, async (span) => {
-				span.setAttributes({
+				span?.setAttributes({
 					'job.queue': name,
 					'job.batch': true,
 					'job.batch_size': data.length
 				})
-				const traced = specs.map((spec) => ({
-					...spec,
-					payload: injectTraceContext(spec.payload, api)
-				}))
+				const traceparent = resolveValidTraceparent(api)
+				for (let i = 0; i < specs.length; i++) {
+					const spec = specs[i]!
+					spec.payload = wrapEnvelope(spec.payload, traceparent)
+				}
 				return {
 					queue: name,
 					count: specs.length,
@@ -566,9 +637,9 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 					...(idempotent
 						? addIdempotentJobsSql(
 								schema,
-								withBatchKeyMode(traced, preserveRunAt)
+								withBatchKeyMode(specs, preserveRunAt)
 							)
-						: addJobsSql(schema, traced, preserveRunAt))
+						: addJobsSql(schema, specs, preserveRunAt))
 				}
 			})
 		})
@@ -638,7 +709,7 @@ export function bindCreateJob<const T extends readonly QueueContract[]>(
 	}
 }
 
-export function createJobsApi<T extends readonly QueueContract[]>(
+export function createJobsApi<T extends readonly AnyQueueContract[]>(
 	createJob: CreateJobFn<T>,
 	queues: T
 ): JobsApi<T> {

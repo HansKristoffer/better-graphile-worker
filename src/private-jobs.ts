@@ -81,17 +81,51 @@ async function settleJob(
 ): Promise<boolean> {
 	const quoted = quoteSchemaName(schema)
 	const values = ownerValues(helpers)
+	const { outcome, report, row } = settle
+
+	// Fast paths for the common single-purpose settlements: skip _private_tasks join and double scan.
+	if (!outcome && !report) {
+		if (row === 'delete') {
+			const result = await client.query<{ owned: number }>(
+				`WITH deleted AS (
+	DELETE FROM ${quoted}._private_jobs
+	WHERE ${owned()}
+	RETURNING job_queue_id
+), unlocked AS (
+	UPDATE ${quoted}._private_job_queues queues SET locked_by = NULL, locked_at = NULL
+	FROM deleted WHERE queues.id = deleted.job_queue_id AND queues.locked_by = $2::text
+)
+SELECT count(*)::int AS owned FROM deleted`,
+				values
+			)
+			return result.rows[0]?.owned === 1
+		}
+		if (row === 'exhaust') {
+			const result = await client.query(
+				`UPDATE ${quoted}._private_jobs SET max_attempts = attempts WHERE ${owned()}`,
+				values
+			)
+			return result.rowCount === 1
+		}
+	}
+
 	const param = (value: unknown) => `$${values.push(value)}`
 	const ctes = [
-		`owned AS (
+		outcome
+			? `owned AS (
 	SELECT jobs.id, tasks.identifier, jobs.attempts, jobs.max_attempts, jobs.created_at
 	FROM ${quoted}._private_jobs jobs
 	JOIN ${quoted}._private_tasks tasks ON tasks.id = jobs.task_id
 	WHERE ${owned('jobs')}
 	FOR UPDATE OF jobs
 )`
+			: `owned AS (
+	SELECT jobs.id
+	FROM ${quoted}._private_jobs jobs
+	WHERE ${owned('jobs')}
+	FOR UPDATE OF jobs
+)`
 	]
-	const { outcome, report, row } = settle
 	if (outcome)
 		ctes.push(`recorded AS (
 	INSERT INTO ${quoted}.${JOB_OUTCOMES_TABLE}
@@ -274,10 +308,12 @@ export async function continueJob(
 				queue_name: string | null
 				key: string | null
 				priority: number
+				attempts: number
 				max_attempts: number
+				created_at: Date
 				flags: string[] | null
 			}>(
-				`SELECT tasks.identifier, jobs.payload, queues.queue_name, jobs.key, jobs.priority, jobs.max_attempts,
+				`SELECT tasks.identifier, jobs.payload, queues.queue_name, jobs.key, jobs.priority, jobs.attempts, jobs.max_attempts, jobs.created_at,
 	(SELECT array_agg(flag) FROM jsonb_object_keys(jobs.flags) AS flag) AS flags
 FROM ${quoted}._private_jobs jobs
 JOIN ${quoted}._private_tasks tasks ON tasks.id = jobs.task_id
@@ -308,25 +344,63 @@ FOR UPDATE OF jobs`,
 			const added = await client.query<{ id: string }>(text, values)
 			const id = added.rows[0]?.id
 			if (!id) throw new Error('Graphile add_job returned no continuation')
-			// Keyed jobs are already exhausted by add_job; this covers unkeyed ones.
-			await client.query(
-				`UPDATE ${quoted}._private_jobs SET max_attempts = attempts WHERE ${owned()}`,
-				params
-			)
-			// Waiting parents follow the job to its continuation.
-			if (job.payload.waited === true)
-				await client.query(
-					`UPDATE ${quoted}.${WAITS_TABLE} SET child_job_id = $2::bigint WHERE child_job_id = $1::bigint AND result IS NULL`,
-					[helpers.job.id, id]
+			const waited = job.payload.waited === true
+			// Delete & unlock immediately for serial lanes (so the continuation starts without
+			// waiting a pollInterval) and when recording outcomes (atomic with deletion).
+			if (recordOutcome || job.queue_name != null) {
+				const finishValues = [...params]
+				const param = (value: unknown) => `$${finishValues.push(value)}`
+				const ctes: string[] = [
+					`deleted AS (
+	DELETE FROM ${quoted}._private_jobs
+	WHERE ${owned()}
+	RETURNING id, job_queue_id
+)`,
+					`unlocked AS (
+	UPDATE ${quoted}._private_job_queues queues SET locked_by = NULL, locked_at = NULL
+	FROM deleted WHERE queues.id = deleted.job_queue_id AND queues.locked_by = $2::text
+)`
+				]
+				if (waited)
+					ctes.push(`repointed AS (
+	UPDATE ${quoted}.${WAITS_TABLE} SET child_job_id = ${param(id)}::bigint
+	FROM deleted WHERE child_job_id = deleted.id AND result IS NULL
+)`)
+				if (recordOutcome)
+					ctes.push(`recorded AS (
+	INSERT INTO ${quoted}.${JOB_OUTCOMES_TABLE}
+		(job_id, task_identifier, state, continued_to, attempts, max_attempts, last_error, created_at)
+	SELECT deleted.id, ${param(job.identifier)}::text, 'continued', ${param(id)}::bigint,
+		${param(job.attempts)}::int, ${param(job.max_attempts)}::int, NULL, ${param(job.created_at)}::timestamptz
+	FROM deleted
+	ON CONFLICT (job_id) DO UPDATE SET state = excluded.state, continued_to = excluded.continued_to,
+		attempts = excluded.attempts, max_attempts = excluded.max_attempts,
+		last_error = excluded.last_error, finished_at = now()
+)`)
+				const finished = await client.query<{ owned: number }>(
+					`WITH ${ctes.join(', ')}
+SELECT count(*)::int AS owned FROM deleted`,
+					finishValues
 				)
-			if (
-				recordOutcome &&
-				!(await settleJob(client, helpers, schema, {
-					outcome: { state: 'continued', continuedTo: id },
-					row: 'delete'
-				}))
-			)
-				throw new StepPersistenceError(String(helpers.job.id))
+				if (finished.rows[0]?.owned !== 1)
+					throw new StepPersistenceError(String(helpers.job.id))
+			} else if (waited) {
+				// Keyed jobs are already exhausted by add_job; this covers unkeyed ones and repoints waits.
+				await client.query(
+					`WITH exhausted AS (
+	UPDATE ${quoted}._private_jobs SET max_attempts = attempts WHERE ${owned()} RETURNING id
+)
+UPDATE ${quoted}.${WAITS_TABLE} SET child_job_id = $4::bigint
+FROM exhausted WHERE child_job_id = exhausted.id AND result IS NULL`,
+					[...params, id]
+				)
+			} else {
+				// Keyed jobs are already exhausted by add_job; this covers unkeyed ones.
+				await client.query(
+					`UPDATE ${quoted}._private_jobs SET max_attempts = attempts WHERE ${owned()}`,
+					params
+				)
+			}
 			await client.query('COMMIT')
 			return id
 		} catch (error) {
@@ -429,8 +503,16 @@ export type ReleasedJob = {
 async function addChildren(
 	client: Pick<PoolClient, 'query'>,
 	prepared: PreparedJob,
-	count: number
+	count: number,
+	mayHaveKey: boolean
 ): Promise<string[]> {
+	if (!mayHaveKey) {
+		const added = await client.query<{ id: string | null }>(
+			prepared.text,
+			prepared.values
+		)
+		return added.rows.flatMap((row) => (row.id ? [row.id] : []))
+	}
 	for (let run = 0; ; run++) {
 		await client.query('SAVEPOINT bgw_children')
 		const added = await client.query<{ id: string | null }>(
@@ -448,6 +530,7 @@ async function addChildren(
 
 /** Where a suspended job's run_at points when its wait has no timeout. */
 const NO_DEADLINE = `'9999-01-01T00:00:00Z'::timestamptz`
+const WAIT_SWEEP_DELETE_LIMIT = 5000
 
 /**
  * One wait of the locked job, in one transaction. The first call enqueues the children
@@ -469,6 +552,7 @@ export async function enterWait(
 		count: number
 		timeout: number | undefined
 		suspended: boolean
+		mayHaveKey?: boolean
 		prepare: () => Promise<PreparedJob>
 	}
 ) {
@@ -493,7 +577,7 @@ export async function enterWait(
 	WHERE parent_job_id = $1::bigint AND wait_id = $2::text FOR UPDATE`,
 				key
 			)
-			let group = existing.rows[0]
+			const group = existing.rows[0]
 			if (!group) {
 				const prepared = await wait.prepare()
 				if (prepared.skipped)
@@ -505,23 +589,38 @@ export async function enterWait(
 	VALUES ($1::bigint, $2::text, $3::int, now() + $4::float8 * interval '1 millisecond')`,
 					[...key, wait.count, wait.timeout ?? null]
 				)
-				const ids = await addChildren(client, prepared, wait.count)
+				const ids = await addChildren(
+					client,
+					prepared,
+					wait.count,
+					wait.mayHaveKey ?? true
+				)
 				if (ids.length !== wait.count)
 					throw new Error(
 						`Wait "${wait.waitId}" enqueued ${ids.length} of ${wait.count} children; a jobKey may have been claimed concurrently`
 					)
+				// Insert wait rows, mark children as waited, and suspend the parent in one statement.
 				await client.query(
-					`INSERT INTO ${quoted}.${WAITS_TABLE} (parent_job_id, wait_id, idx, child_job_id)
-	SELECT $1::bigint, $2::text, child.idx - 1, child.id FROM unnest($3::bigint[]) WITH ORDINALITY AS child(id, idx)`,
-					[...key, ids]
+					`WITH inserted AS (
+	INSERT INTO ${quoted}.${WAITS_TABLE} (parent_job_id, wait_id, idx, child_job_id)
+	SELECT $1::bigint, $2::text, child.idx - 1, child.id
+	FROM unnest($3::bigint[]) WITH ORDINALITY AS child(id, idx)
+), marked AS (
+	UPDATE ${quoted}._private_jobs SET payload = (payload::jsonb || '{"waited": true}'::jsonb)::json
+	WHERE id = ANY($3::bigint[]) AND json_typeof(payload) = 'object'
+)
+UPDATE ${quoted}._private_jobs jobs SET
+	attempts = jobs.attempts - $4::int,
+	run_at = least(
+		CASE WHEN $4::int = 1 THEN 'infinity'::timestamptz ELSE jobs.run_at END,
+		coalesce(groups.deadline, ${NO_DEADLINE}) - ${graphileBackoff('jobs.attempts - $4::int')}
+	)
+FROM ${groups} groups
+WHERE jobs.id = $1::bigint AND groups.parent_job_id = $1::bigint AND groups.wait_id = $2::text`,
+					[...key, ids, wait.suspended ? 0 : 1]
 				)
-				// Their workers report a final state only for jobs carrying this mark.
-				await client.query(
-					`UPDATE ${quoted}._private_jobs SET payload = (payload::jsonb || '{"waited": true}'::jsonb)::json
-	WHERE id = ANY($1::bigint[]) AND json_typeof(payload) = 'object'`,
-					[ids]
-				)
-				group = { remaining: wait.count, expired: false }
+				await client.query('COMMIT')
+				return { state: 'suspended' as const }
 			}
 
 			if (group.remaining === 0 || group.expired) {
@@ -587,18 +686,32 @@ async function finishWait(
 				timedOut: rows.rows.filter((row) => !row.result).map((row) => row.id)
 			}
 
-	await writeCheckpoint(
-		helpers,
-		schema,
-		String(helpers.job.id),
-		waitId,
-		{ output: checkpoint },
-		client
+	const jobId = String(helpers.job.id)
+	const result = await client.query(
+		`WITH owned AS (
+	SELECT id, payload::jsonb AS data FROM ${quoted}._private_jobs
+	WHERE ${owned()} FOR UPDATE
+), patched AS (
+	UPDATE ${quoted}._private_jobs jobs SET
+		payload = jsonb_set(owned.data, '{steps}', CASE WHEN jsonb_typeof(owned.data->'steps') = 'object' THEN owned.data->'steps' ELSE '{}'::jsonb END || jsonb_build_object($4::text, $5::jsonb), true),
+		updated_at = now()
+	FROM owned WHERE jobs.id = owned.id AND owned.data->>'__bgw' = '2' AND owned.data ? 'payload'
+	RETURNING jobs.id
+), removed AS (
+	DELETE FROM ${quoted}.${WAIT_GROUPS_TABLE}
+	USING patched
+	WHERE parent_job_id = patched.id AND wait_id = $4::text
+)
+SELECT id FROM patched`,
+		[
+			jobId,
+			helpers.job.locked_by,
+			helpers.job.locked_at,
+			waitId,
+			JSON.stringify({ output: checkpoint })
+		]
 	)
-	await client.query(
-		`DELETE FROM ${quoted}.${WAIT_GROUPS_TABLE} WHERE parent_job_id = $1::bigint AND wait_id = $2::text`,
-		key
-	)
+	if (result.rowCount !== 1) throw new StepPersistenceError(jobId)
 	return checkpoint
 }
 
@@ -645,10 +758,13 @@ FROM ${quoted}.${WAIT_GROUPS_TABLE} groups
 WHERE groups.remaining = 0 AND jobs.id = groups.parent_job_id AND jobs.locked_at IS NULL
 AND jobs.run_at > now() AND jobs.attempts < jobs.max_attempts`
 	)
-	// ponytail: one unbounded delete per sweep; batch it if orphaned groups ever pile up.
 	await client.query(
-		`DELETE FROM ${quoted}.${WAIT_GROUPS_TABLE} groups
-WHERE NOT EXISTS (SELECT 1 FROM ${quoted}._private_jobs jobs WHERE jobs.id = groups.parent_job_id)`
+		`DELETE FROM ${quoted}.${WAIT_GROUPS_TABLE} WHERE (parent_job_id, wait_id) IN (
+	SELECT groups.parent_job_id, groups.wait_id
+	FROM ${quoted}.${WAIT_GROUPS_TABLE} groups
+	WHERE NOT EXISTS (SELECT 1 FROM ${quoted}._private_jobs jobs WHERE jobs.id = groups.parent_job_id)
+	LIMIT ${WAIT_SWEEP_DELETE_LIMIT}
+)`
 	)
 	return lost.rows.map((row) => row.child_job_id)
 }

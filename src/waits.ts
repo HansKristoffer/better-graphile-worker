@@ -1,4 +1,4 @@
-import type { QueueContract } from './queue.js'
+import type { AnyQueueContract, ZodParserSchema } from './queue.js'
 import {
 	ChildJobFailedError,
 	JobValidationError,
@@ -6,7 +6,11 @@ import {
 } from './errors.js'
 import { isPlainObject } from './payload.js'
 import { quoteSchemaName } from './schema-name.js'
-import { assertJsonValue, type JsonValue } from './validation.js'
+import {
+	cloneJsonValue,
+	safeParseSchema,
+	type JsonValue
+} from './validation.js'
 
 export type WaitOptions = {
 	/**
@@ -59,32 +63,41 @@ CREATE TABLE IF NOT EXISTS ${quoted}.${WAITS_TABLE} (
 	PRIMARY KEY (parent_job_id, wait_id, idx),
 	FOREIGN KEY (parent_job_id, wait_id) REFERENCES ${quoted}.${WAIT_GROUPS_TABLE} ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS ${WAITS_TABLE}_pending ON ${quoted}.${WAITS_TABLE} (child_job_id) WHERE result IS NULL;`
+CREATE INDEX IF NOT EXISTS ${WAITS_TABLE}_pending ON ${quoted}.${WAITS_TABLE} (child_job_id) WHERE result IS NULL;
+CREATE INDEX IF NOT EXISTS ${WAIT_GROUPS_TABLE}_ready ON ${quoted}.${WAIT_GROUPS_TABLE} (parent_job_id) WHERE remaining = 0;`
 }
 
 /** Validated on both sides, like inputs: by the child's worker and by the parent. */
-async function parseOutput(queue: QueueContract, value: unknown) {
-	const parsed = await queue.outputSchema?.safeParseAsync(value)
-	if (parsed && !parsed.success)
-		throw new JobValidationError(queue.name, parsed.error.issues, 'output')
-	return parsed?.data
+async function parseOutput(queue: AnyQueueContract, value: unknown) {
+	if (!queue.outputSchema) return undefined
+	const parsed = safeParseSchema(queue.outputSchema as ZodParserSchema, value)
+	const resolved = parsed instanceof Promise ? await parsed : parsed
+	if (!resolved.success)
+		throw new JobValidationError(
+			queue.name,
+			resolved.error!.issues.map((issue) => ({
+				path: [...issue.path],
+				message: issue.message
+			})),
+			'output'
+		)
+	return resolved.data
 }
 
 /** Validate a handler's return value against `outputSchema` and keep its JSON input. */
 export async function encodeQueueOutput(
-	queue: QueueContract,
+	queue: AnyQueueContract,
 	value: unknown
 ): Promise<JsonValue | undefined> {
 	if (!queue.outputSchema) return undefined
 	await parseOutput(queue, value)
-	assertJsonValue(value, true)
-	return value === undefined ? undefined : JSON.parse(JSON.stringify(value))
+	return cloneJsonValue(value, true) as JsonValue | undefined
 }
 
 /** Results in input order; a stored timeout throws again so replays stay deterministic. */
 export async function decodeWaitCheckpoint(
 	waitId: string,
-	queue: QueueContract,
+	queue: AnyQueueContract,
 	stored: unknown
 ): Promise<WaitResult<unknown>[]> {
 	if (isPlainObject(stored) && Array.isArray(stored.timedOut))
