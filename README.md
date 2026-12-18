@@ -164,6 +164,8 @@ A plain cron queue (no `inputSchema`) is serial by default, so a tick that outla
 
 `createJob` creates one job even for array schemas. `createJobs` accepts a readonly array and performs one atomic SQL statement after validating every input; failures include the item index. Shared `jobKey` and `jobKeyMode` are unavailable in batch options; per-item keys come from `deriveJobOptions` (below). Within one batch, keys must be distinct and every keyed item must use the same mode, `replace` or `preserve_run_at`. Ids are returned in input order. Batches are never automatically chunked, since that would change atomicity. Keyed array jobs replace a single payload consistently, regardless of tracing.
 
+A cron-init queue can set `spread` (such as `spread: '45m'`), and `createJobs` / `prepareJobs` accept `{ spread }`, to stagger a batch's `runAt` across that window in stratified jittered slots — including a single-item batch — so scheduled fan-outs do not all run at once. `spread` adds to any batch `runAt`, `delay`, or derived `delay`; direct `createJob` calls on the same queue run immediately without spread.
+
 `shouldSkipEnqueue({ queue })` returning true produces `null` for one job and `[]` for a batch. Named functions in `jobs` are stable, enumerable and frozen.
 
 ## Lanes, transactions and long-running jobs

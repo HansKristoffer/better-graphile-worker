@@ -49,6 +49,8 @@ export type BatchJobOptions = Omit<
 	JobOptions,
 	'jobKey' | 'jobKeyMode' | 'idempotencyKey'
 > & {
+	/** Spread the batch's `runAt` across this duration with stratified jitter. */
+	spread?: Duration
 	jobKey?: never
 	jobKeyMode?: never
 	idempotencyKey?: never

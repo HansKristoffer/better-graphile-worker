@@ -1,7 +1,7 @@
 import { payloadDebugJoin, readProgress } from './private-jobs.js'
 import { UnknownQueueError } from './errors.js'
 import type { JobProgressSnapshot } from './progress.js'
-import { assertInteger } from './validation.js'
+import { assertInteger, parseDuration } from './validation.js'
 import type { WorkerUtils } from 'graphile-worker'
 import type z from 'zod'
 import type { AnyQueueContract } from './queue.js'
@@ -15,6 +15,8 @@ export type QueueDefinition = {
 	name: string
 	type: 'regular' | 'cron' | 'cron-init'
 	cron: string | null
+	/** Fan-out spread window in milliseconds for a cron-init queue; null when unset. */
+	spread: number | null
 	serial: boolean | string | null
 	maxAttempts: number
 	/** Attempt timeout in milliseconds, including the worker default; null when unlimited. */
@@ -104,6 +106,10 @@ export function getQueueDefinitions(
 		name: queue.name,
 		type: getQueueType(queue),
 		cron: formatCronSchedule(queue.cron),
+		spread:
+			queue.spread === undefined
+				? null
+				: parseDuration(queue.spread, `Queue "${queue.name}" spread`),
 		serial: queue.serial ?? (getQueueType(queue) === 'cron' ? true : null),
 		maxAttempts: queue.maxAttempts ?? defaultMaxAttempts,
 		timeout:

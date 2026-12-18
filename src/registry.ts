@@ -96,6 +96,13 @@ export function normalizeWorkerQueues<T extends readonly AnyQueueContract[]>(
 			throw new TypeError(
 				`initFn requires a cron schedule and inputSchema for "${queue.name}"`
 			)
+		if (queue.spread !== undefined) {
+			if (queue.cron === undefined || !queue.inputSchema)
+				throw new TypeError(
+					`spread requires a cron schedule and inputSchema for "${queue.name}"`
+				)
+			parseDuration(queue.spread, `Queue "${queue.name}" spread`)
+		}
 		const onPermanentFailure =
 			'onPermanentFailure' in value ? value.onPermanentFailure : undefined
 		if (

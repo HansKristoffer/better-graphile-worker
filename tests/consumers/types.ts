@@ -974,3 +974,39 @@ createCli(partial)
 void worker.listJobs({ queue: 'email' })
 void worker.listJobs({ queue: 'gather_cron-init' })
 void worker.listJobs({ queue: 'dynamic-queue-name' })
+
+// Spread: cron-init queues and batch options accept a Duration; regular/plain-cron and single jobs reject it.
+const spreadContract = defineQueue({
+	name: 'spreadContract',
+	cron: '0 * * * *',
+	spread: '45m',
+	inputSchema: z.object({ id: z.string() })
+})
+const spreadInline = defineQueue({
+	name: 'spreadInline',
+	cron: '0 * * * *',
+	spread: 30_000,
+	inputSchema: z.object({ id: z.string() }),
+	initFn: () => [{ id: '1' }],
+	processFn: () => {}
+})
+void [spreadContract, spreadInline]
+// @ts-expect-error Regular queues cannot configure cron-init spread.
+defineQueue({ name: 'badSpreadRegular', inputSchema: z.string(), spread: '5m' })
+// @ts-expect-error Plain cron queues have no fan-out to spread.
+defineQueue({ name: 'badSpreadCron', cron: '0 * * * *', spread: '5m' })
+defineQueue({
+	name: 'badSpreadDuration',
+	cron: '0 * * * *',
+	// @ts-expect-error Spread requires a valid Duration unit.
+	spread: '5 mins',
+	inputSchema: z.string()
+})
+client.createJobs('email', [{ to: 'person' }], { spread: '10m' })
+client.prepareJobs('email', [{ to: 'person' }], { spread: 60_000 })
+// @ts-expect-error Single-job enqueue does not accept spread.
+client.createJob('email', { to: 'person' }, { spread: '10m' })
+// @ts-expect-error Batch spread requires a valid Duration.
+client.createJobs('email', [{ to: 'person' }], { spread: '10 mins' })
+const defSpread: number | null = worker.getQueueDefinitions()[0]!.spread
+void defSpread
