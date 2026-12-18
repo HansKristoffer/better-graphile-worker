@@ -177,6 +177,8 @@ export type QueueContract<
 	readonly runner?: string
 	readonly cron?: CronSchedule
 	readonly cronOptions?: Readonly<QueueCronOptions>
+	/** Spread a cron-init fan-out across this duration with stratified jitter. */
+	readonly spread?: Duration
 	/** Synchronous, pure: derive a lane, key, priority or flags from each job's wire input. */
 	deriveJobOptions?(
 		input: TSchema extends ZodSchemaLike
@@ -238,6 +240,7 @@ export type RegularQueueContract<
 	readonly inputSchema: S
 	readonly cron?: never
 	readonly cronOptions?: never
+	readonly spread?: never
 }
 export type CronQueueContract<
 	N extends string = string,
@@ -246,6 +249,7 @@ export type CronQueueContract<
 	readonly cron: CronSchedule
 	readonly inputSchema?: never
 	readonly deriveJobOptions?: never
+	readonly spread?: never
 }
 export type CronInitQueueContract<
 	S extends ZodSchemaLike,

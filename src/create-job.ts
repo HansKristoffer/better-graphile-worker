@@ -207,6 +207,24 @@ function withBatchKeyMode(
 	)
 }
 
+/** Stratified jitter: item `index` of `count` lands randomly inside its `spreadMs / count` slot. */
+function spreadRunAt(
+	baseRunAt: TaskSpec['runAt'],
+	fallbackNowMs: number | undefined,
+	index: number,
+	count: number,
+	spreadMs: number
+): Date {
+	const originMs =
+		baseRunAt === undefined
+			? (fallbackNowMs ?? Date.now())
+			: baseRunAt instanceof Date
+				? baseRunAt.getTime()
+				: new Date(baseRunAt).getTime()
+	const offsetMs = Math.floor(((index + Math.random()) / count) * spreadMs)
+	return new Date(originMs + offsetMs)
+}
+
 export function resolveEnqueueSpec(
 	queue: AnyQueueContract,
 	explicit: JobOptions | undefined,
@@ -296,6 +314,13 @@ export function bindCreateJob<const T extends readonly AnyQueueContract[]>(
 			throw new TypeError(
 				`Queue "${queue.name}" requires an inputSchema or cron schedule`
 			)
+		if (queue.spread !== undefined) {
+			if (queue.cron === undefined || !queue.inputSchema)
+				throw new TypeError(
+					`spread requires a cron schedule and inputSchema for "${queue.name}"`
+				)
+			parseDuration(queue.spread, `Queue "${queue.name}" spread`)
+		}
 		resolveEnqueueSpec(queue, undefined, defaultMaxAttempts)
 		if (queue.cron !== undefined) {
 			resolveEnqueueSpec(queue, undefined, defaultMaxAttempts, true)
@@ -427,11 +452,19 @@ export function bindCreateJob<const T extends readonly AnyQueueContract[]>(
 			)
 		const validate =
 			jobOptions?.validateOnEnqueue ?? options.validateOnEnqueue ?? true
+		const spreadMs =
+			jobOptions?.spread === undefined
+				? undefined
+				: parseDuration(jobOptions.spread, 'spread')
 		const { jobKeyMode: baseKeyMode, ...baseSpec } = resolveEnqueueSpec(
 			queue,
 			jobOptions,
 			defaultMaxAttempts
 		)
+		const spreadBaseMs =
+			spreadMs !== undefined && baseSpec.runAt === undefined
+				? Date.now()
+				: undefined
 		const hasDerive = queue.deriveJobOptions !== undefined
 		const specs = new Array<AddJobsJobSpec & EnqueueSpec>(data.length)
 		let keys: Map<string, number> | undefined
@@ -475,7 +508,14 @@ export function bindCreateJob<const T extends readonly AnyQueueContract[]>(
 				keys.set(spec.jobKey, index)
 			}
 			if (spec.idempotencyKey !== undefined) idempotent = true
-			specs[index] = { identifier: name, ...spec, payload }
+			const runAt =
+				spreadMs === undefined
+					? spec.runAt
+					: spreadRunAt(spec.runAt, spreadBaseMs, index, data.length, spreadMs)
+			specs[index] =
+				runAt === undefined
+					? { identifier: name, ...spec, payload }
+					: { identifier: name, ...spec, runAt, payload }
 		}
 		return {
 			specs,

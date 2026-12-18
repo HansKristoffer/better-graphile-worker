@@ -860,9 +860,13 @@ export function buildTaskList<TQueues extends readonly AnyQueueContract[]>(
 				ctx.span.setAttribute('graphile.init_items_count', items.length)
 
 				if (items.length > 0) {
-					const jobIds = await ctx.createJobs(processingTaskName, items, {
-						validateOnEnqueue: true
-					})
+					const jobIds = await ctx.createJobs(
+						processingTaskName,
+						items,
+						q.spread === undefined
+							? { validateOnEnqueue: true }
+							: { validateOnEnqueue: true, spread: q.spread }
+					)
 					ctx.logger.info('Enqueued items for processing', {
 						jobCount: jobIds.length
 					})
@@ -994,13 +998,17 @@ export function buildCronItems(
 	return cronItems
 }
 
+/** `30s`, `2m`, `1500ms`: durations the startup log lists. */
+function formatDuration(ms: number): string {
+	if (ms % 1000) return `${ms}ms`
+	const seconds = ms / 1000
+	if (seconds < 60) return `${seconds}s`
+	return seconds % 60 ? `${seconds}s` : `${seconds / 60}m`
+}
+
 /** `30s`, `1.5m`: the timeouts the startup log lists. */
 function formatTimeout(ms: number | undefined): string {
-	if (ms === undefined) return 'no timeout'
-	if (ms % 1000) return `timeout ${ms}ms`
-	const seconds = ms / 1000
-	if (seconds < 60) return `timeout ${seconds}s`
-	return seconds % 60 ? `timeout ${seconds}s` : `timeout ${seconds / 60}m`
+	return ms === undefined ? 'no timeout' : `timeout ${formatDuration(ms)}`
 }
 
 export function logRegisteredQueues(
@@ -1021,8 +1029,12 @@ export function logRegisteredQueues(
 			q.timeout === false ? undefined : (q.timeout ?? defaultTimeout)
 		)
 		if (type === 'cron-init') {
+			const spread =
+				q.spread === undefined
+					? ''
+					: `, spread ${typeof q.spread === 'string' ? q.spread : formatDuration(q.spread)}`
 			logger.info(
-				`  - ${q.name}${CRON_INIT_SUFFIX} (cron-init: ${formatCronSchedule(q.cron)}, ${timeout})`
+				`  - ${q.name}${CRON_INIT_SUFFIX} (cron-init: ${formatCronSchedule(q.cron)}${spread}, ${timeout})`
 			)
 			logger.info(`  - ${q.name} (processor, ${timeout})`)
 		} else if (type === 'cron') {

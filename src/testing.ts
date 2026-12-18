@@ -461,8 +461,14 @@ export function createTestHarness<
 				ran.add(next.id)
 				if (next.queue.endsWith(CRON_INIT_SUFFIX)) {
 					const name = next.queue.slice(0, -CRON_INIT_SUFFIX.length)
+					const queue = getQueue(name)
 					const items = await harness.init(name)
-					if (items.length) await producer.enqueueMany(name, items)
+					if (items.length)
+						await producer.enqueueMany(
+							name,
+							items,
+							queue.spread === undefined ? undefined : { spread: queue.spread }
+						)
 				} else await harness.process(next.queue, next.payload)
 			}
 		}
