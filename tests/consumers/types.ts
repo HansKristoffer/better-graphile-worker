@@ -23,7 +23,8 @@ import { createTestHarness } from 'better-graphile-worker/testing'
 import { createCli } from 'better-graphile-worker/cli'
 import {
 	runPreparedJob,
-	type RawQueryClient
+	type RawQueryClient,
+	type TransactionClient
 } from 'better-graphile-worker/prisma'
 
 const pool = new Pool()
@@ -902,6 +903,42 @@ export const plainTransactional = async (
 		{ task: 'turnReply', payload: { id: 'a' } },
 		{ required: true }
 	)
+	return [ids, id]
+}
+// Prisma 8's own signatures, so its transaction fits as well.
+type Prisma8TransactionLike = {
+	readonly raw: {
+		readonly sql: (
+			strings: TemplateStringsArray,
+			...values: (string | number | boolean | bigint | Uint8Array)[]
+		) => {
+			returnsRow<
+				Spec extends Record<
+					string,
+					string | { codecId: string; nullable?: boolean }
+				>
+			>(spec: Spec): { build(): { readonly row: Spec } }
+			affectedCount(): { build(): { readonly count: true } }
+		}
+	}
+	query<Row>(
+		plan: { readonly row: Row },
+		options?: { readonly signal?: AbortSignal }
+	): PromiseLike<Row[]>
+	execute(plan: { readonly count: true }): Promise<{ affectedRows: number }>
+}
+export const prisma8Transactional = async (tx: Prisma8TransactionLike) => {
+	const client: TransactionClient = tx
+	const ids: string[] = await runPreparedJob(
+		client,
+		await workerPool.prepareJob('turnReply', { id: 'a' })
+	)
+	const id: string | null = await workerPool.enqueueInTransaction(tx, {
+		task: 'turnReply',
+		payload: { id: 'a' }
+	})
+	// @ts-expect-error A client that runs no raw statement is refused
+	void workerPool.enqueueInTransaction({}, { task: 'nightly' })
 	return [ids, id]
 }
 // A union of requests prepares without a branch per queue.

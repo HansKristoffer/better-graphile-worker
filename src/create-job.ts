@@ -57,7 +57,7 @@ import { assertValidSchemaName } from './schema-name.js'
 import {
 	runPreparedJob,
 	type EnqueueInTransactionOptions,
-	type RawQueryClient
+	type TransactionClient
 } from './prisma.js'
 
 export const DEFAULT_GRAPHILE_JOB_MAX_ATTEMPTS = 4
@@ -685,7 +685,7 @@ export function bindCreateJob<const T extends readonly AnyQueueContract[]>(
 		})
 	}
 	async function enqueueOneInTransaction(
-		tx: RawQueryClient,
+		tx: TransactionClient,
 		job: JobRequestObject,
 		transactionOptions?: EnqueueInTransactionOptions
 	): Promise<string | null> {

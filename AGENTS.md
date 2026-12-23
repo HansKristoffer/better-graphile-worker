@@ -42,6 +42,7 @@ A change usually works on the path you tested and is missing elsewhere. Before c
 
 - **Entry points.** Enqueue behavior is reachable through `createJob`, `createJobs`, `jobs.*`, `ctx.createJob(s)`, `prepareJob(s)`, cron-init fan-out, the job client and the CLI. Fixing one is not fixing the feature.
 - **Subpath exports.** `.`, `/client`, `/testing`, `/advanced`, `/cli` and `/prisma` are separate entry points in [`package.json`](package.json). New public API needs an export in the right one.
+- **Prisma majors.** `enqueueInTransaction` and `runPreparedJob` take a Prisma 7 transaction, a Prisma 8 transaction and a custom `RawQueryClient`, recognised by shape in [`src/prisma.ts`](src/prisma.ts). Prisma is a dev dependency only: never import it from `src/` outside tests. Prisma 8 refuses a bare null, so every placeholder in our SQL needs a cast that types a literal `NULL`.
 - **Test harness.** `createTestHarness` shares parsing, child-enqueue validation and step replay with production. Route new behavior through the shared code instead of reimplementing it in the harness.
 - **Registration styles.** Inline handlers and contract + handler registry are both supported. Check types and runtime for both.
 - **Reverse states.** If you added a way in, add the way out and the way to see it: retry for fail, admin visibility for retention.

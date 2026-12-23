@@ -240,6 +240,13 @@ await worker.createJob('sendEmail', input, { idempotencyKey: `welcome:${userId}`
 import { runPreparedJob } from 'better-graphile-worker/prisma'
 
 const job = await worker.prepareJob('advanceRun', { shopId, runId })
+// Prisma 8
+await db.transaction(async (tx) => {
+  const run = await tx.orm.public.Run.where({ id: runId, status: 'sealed' }).updateFirst({ status: 'approved' })
+  if (!run) throw new Error('The run is no longer sealed')
+  const [jobId] = await runPreparedJob(tx, job)
+})
+// Prisma 7
 await prisma.$transaction(async (tx) => {
   await tx.run.update({ where: { id: runId, status: 'sealed' }, data: { status: 'approved' } })
   const [jobId] = await runPreparedJob(tx, job)
@@ -247,7 +254,7 @@ await prisma.$transaction(async (tx) => {
 // node-postgres: await client.query(job.text, job.values) between BEGIN and COMMIT
 ```
 
-`runPreparedJob` runs the statement through `$queryRawUnsafe` and returns the job ids in input order (none when skipped or empty). A single job that lost that key race is run again in the same transaction, up to two more times; the rerun sees the locked job and frees its key. A batch, or a job that keeps losing, throws `EnqueueCountError` (with `queue`, `expected` and `actual`), which rolls the transaction back; retry the transaction. It works with any client whose `$queryRawUnsafe(query, ...values)` resolves to the rows, generic like Prisma's or not, such as your own transaction seam (`RawQueryClient`); the rows are checked at runtime. The package does not depend on Prisma.
+`runPreparedJob` takes a Prisma 7 or Prisma 8 transaction as it is, and returns the job ids in input order (none when skipped or empty). A single job that lost that key race is run again in the same transaction, up to two more times; the rerun sees the locked job and frees its key. A batch, or a job that keeps losing, throws `EnqueueCountError` (with `queue`, `expected` and `actual`), which rolls the transaction back; retry the transaction. With another client, pass your own transaction seam: any object whose `$queryRawUnsafe(query, ...values)` resolves to the rows (`RawQueryClient`), generic like Prisma 7's or not. A client that has this method always runs through it. The rows are checked at runtime. The package does not depend on Prisma.
 
 Pass `{ required: true }` when the transaction must not commit without its jobs: a statement skipped by `shouldSkipEnqueue()` then throws `EnqueueSkippedError` instead of returning no ids. Immediate enqueues rerun the same race: a keyed batch runs in its own transaction and rolls back before each rerun, so a final `EnqueueCountError` means nothing was enqueued.
 
@@ -258,8 +265,9 @@ For one job, `worker.enqueueInTransaction(tx, job, { required })` prepares and r
 ```ts
 const workers = createBetterWorkerPool({ pgPool, queues, runners, transactionalJobKeyMode: 'unsafe_dedupe' })
 
-await prisma.$transaction(async (tx) => {
-  await tx.run.update({ where: { id: runId }, data: { status: 'approved' } })
+// Prisma 8; on Prisma 7, call it the same way inside prisma.$transaction.
+await db.transaction(async (tx) => {
+  await tx.orm.public.Run.where({ id: runId }).updateFirst({ status: 'approved' })
   // advanceRun derives its key, which then uses unsafe_dedupe.
   await workers.enqueueInTransaction(tx, { task: 'advanceRun', payload: { shopId, runId } }, { required: true })
 })

@@ -1,9 +1,21 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	describe,
+	expect,
+	test
+} from 'bun:test'
 import { Pool, type PoolClient } from 'pg'
 import { z } from 'zod'
 import { createJobClient } from './job-client.js'
 import { defineQueue } from './queue.js'
-import { runPreparedJob, type RawQueryClient } from './prisma.js'
+import {
+	runPreparedJob,
+	type RawQueryClient,
+	type RawSqlClient
+} from './prisma.js'
+import { createPrisma8, ORDER_TABLE } from '../tests/fixtures/prisma-8.js'
 import { EnqueueCountError, EnqueueSkippedError } from './errors.js'
 import type {
 	EnqueueInTransactionFn,
@@ -100,6 +112,42 @@ describe('runPreparedJob', () => {
 			await expect(
 				runPreparedJob(answering(result), prepared(1))
 			).rejects.toThrow(TypeError)
+	})
+
+	test('maps placeholders to template values by number for a Prisma 8 client', async () => {
+		const seen: unknown[] = []
+		const tx: RawSqlClient = {
+			raw: {
+				sql: (strings, ...values) => {
+					seen.push([...strings], [...strings.raw], values)
+					return { returnsRow: () => ({ build: () => 'plan' }) }
+				}
+			},
+			query: async (plan) => {
+				seen.push(plan)
+				return [{ id: '1' }]
+			}
+		}
+		await runPreparedJob(tx, {
+			...prepared(1),
+			text: 'f($2::int, $1::text, $3::text, $2::int, $10::text)',
+			values: ['a', 0, null, '', '', '', '', '', '', 'ten']
+		})
+		const strings = [
+			'f(',
+			'::int, ',
+			'::text, NULL::text, ',
+			'::int, ',
+			'::text)'
+		]
+		expect(seen).toEqual([strings, strings, [0, 'a', 0, 'ten'], 'plan'])
+	})
+
+	test('names what it needs when the client can run no raw statement', async () => {
+		for (const tx of [{}, { query: async () => [] }, { raw: {} }])
+			await expect(runPreparedJob(tx as never, prepared(1))).rejects.toThrow(
+				'needs a Prisma transaction or a client with $queryRawUnsafe'
+			)
 	})
 })
 
@@ -355,5 +403,145 @@ suite('enqueueInTransaction on PostgreSQL', () => {
 			connection.release()
 			await dedupe.release()
 		}
+	})
+})
+
+suite('a Prisma 8 transaction on PostgreSQL', () => {
+	const schema = `bgw_prisma8_${process.pid}`
+	const pool = new Pool({ connectionString: process.env.DATABASE_URL })
+	pool.on('error', () => {})
+	const db = createPrisma8(pool)
+	const charge = defineQueue({
+		name: 'charge',
+		inputSchema: z.object({ id: z.string() })
+	})
+	const nightly = defineQueue({ name: 'nightly', cron: '0 3 * * *' })
+	const queues = [charge, nightly] as const
+	const client = createJobClient({ pgPool: pool, schema, queues })
+	const saved = async () => {
+		const jobs = await pool.query(
+			`SELECT id::text, key, priority, max_attempts, flags, queue_name FROM "${schema}".jobs ORDER BY id`
+		)
+		const orders = await pool.query(`SELECT id FROM "${ORDER_TABLE}"`)
+		return { jobs: jobs.rows, orders: orders.rows.map((row) => row.id) }
+	}
+
+	beforeAll(async () => {
+		await client.migrate()
+		await pool.query(`CREATE TABLE "${ORDER_TABLE}" (id text PRIMARY KEY)`)
+	})
+	afterEach(() =>
+		pool.query(
+			`TRUNCATE "${ORDER_TABLE}", "${schema}"._private_jobs, "${schema}".bgw_idempotency_keys`
+		)
+	)
+	afterAll(async () => {
+		await client.release()
+		await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+		await pool.query(`DROP TABLE IF EXISTS "${ORDER_TABLE}"`)
+		await db.close()
+		await pool.end()
+	})
+
+	test('a job without options commits with the write beside it', async () => {
+		const id: string | null = await db.transaction(async (tx) => {
+			await tx.orm.public.Order.create({ id: 'a' })
+			return client.enqueueInTransaction(tx, { task: 'nightly' })
+		})
+		expect(await saved()).toMatchObject({
+			jobs: [{ id, key: null, priority: 0, flags: null }],
+			orders: ['a']
+		})
+	})
+
+	test('job options reach the job', async () => {
+		const runAt = new Date('2100-01-01T00:00:00Z')
+		await db.transaction((tx) =>
+			client.enqueueInTransaction(tx, {
+				task: 'charge',
+				payload: { id: "a $1 'quoted' \\" },
+				jobKey: 'charge:a',
+				priority: -3,
+				maxAttempts: 7,
+				queueName: 'lane',
+				flags: ['slow'],
+				runAt
+			})
+		)
+		expect((await saved()).jobs).toMatchObject([
+			{
+				key: 'charge:a',
+				priority: -3,
+				max_attempts: 7,
+				queue_name: 'lane',
+				flags: { slow: true }
+			}
+		])
+		const { rows } = await pool.query(
+			`SELECT run_at, payload FROM "${schema}"._private_jobs`
+		)
+		expect(rows[0].run_at).toEqual(runAt)
+		expect(rows[0].payload.payload).toEqual({ id: "a $1 'quoted' \\" })
+	})
+
+	test('a batch commits in order, and rolls back with the write beside it', async () => {
+		const batch = await client.prepareJobs('charge', [{ id: 'b' }, { id: 'c' }])
+		const failure = new Error('later step failed')
+		await expect(
+			db.transaction(async (tx) => {
+				await tx.orm.public.Order.create({ id: 'lost' })
+				expect(await runPreparedJob(tx, batch)).toHaveLength(2)
+				throw failure
+			})
+		).rejects.toBe(failure)
+		expect(await saved()).toEqual({ jobs: [], orders: [] })
+
+		const ids = await db.transaction((tx) => runPreparedJob(tx, batch))
+		expect((await saved()).jobs.map((job) => job.id)).toEqual(ids)
+	})
+
+	test('a missing job throws EnqueueCountError and rolls the transaction back', async () => {
+		const batch = await client.prepareJobs('charge', [{ id: 'b' }, { id: 'c' }])
+		await expect(
+			db.transaction(async (tx) => {
+				await tx.orm.public.Order.create({ id: 'lost' })
+				await runPreparedJob(tx, { ...batch, count: 3 })
+			})
+		).rejects.toBeInstanceOf(EnqueueCountError)
+		expect(await saved()).toEqual({ jobs: [], orders: [] })
+	})
+
+	test('an idempotent job returns the first id', async () => {
+		const job = {
+			task: 'charge',
+			payload: { id: 'a' },
+			idempotencyKey: 'once'
+		} as const
+		const [first, second] = await db.transaction(async (tx) => [
+			await client.enqueueInTransaction(tx, job),
+			await client.enqueueInTransaction(tx, job)
+		])
+		expect(second).toBe(first!)
+		expect((await saved()).jobs).toHaveLength(1)
+	})
+
+	test('a savepoint takes back only its own job', async () => {
+		await db.transaction(async (tx) => {
+			await client.enqueueInTransaction(tx, {
+				task: 'charge',
+				payload: { id: 'kept' },
+				jobKey: 'kept'
+			})
+			await tx
+				.transaction(async (inner) => {
+					await client.enqueueInTransaction(inner, {
+						task: 'charge',
+						payload: { id: 'undone' }
+					})
+					throw new Error('undo')
+				})
+				.catch(() => {})
+		})
+		expect((await saved()).jobs).toMatchObject([{ key: 'kept' }])
 	})
 })

@@ -12,6 +12,7 @@ import { StepPersistenceError } from './errors.js'
 import { createWorkerClient } from './client.js'
 import { addJobSql, addJobsSql } from './enqueue-sql.js'
 import { runPreparedJob } from './prisma.js'
+import { createPrisma8 } from '../tests/fixtures/prisma-8.js'
 import type { JobFinishedEvent } from './hooks.js'
 
 function deferred() {
@@ -346,7 +347,14 @@ suite('long-running, per-tenant workloads', () => {
 				connection.release()
 			}
 		}
-		for (const mode of ['single', 'batch', 'transaction'] as const) {
+		const prisma8 = createPrisma8(pool)
+		const rerunnable = {
+			queue: 'keyed',
+			count: 1,
+			skipped: false,
+			...addJobSql(schema, 'keyed', {}, { jobKey: 'k:race' })
+		}
+		for (const mode of ['single', 'batch', 'transaction', 'prisma8'] as const) {
 			const batch = mode === 'batch'
 			const id = await worker.createJob('keyed', { id: 'race' })
 			await pool.query(`CREATE FUNCTION "${schema}".block_insert() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -361,19 +369,14 @@ suite('long-running, per-tenant workloads', () => {
 			])
 			const pending = (
 				mode === 'transaction'
-					? inTransaction((tx) =>
-							runPreparedJob(tx, {
-								queue: 'keyed',
-								count: 1,
-								skipped: false,
-								...addJobSql(schema, 'keyed', {}, { jobKey: 'k:race' })
-							})
-						)
-					: batch
-						? adapter.enqueue.addJobs([
-								{ identifier: 'keyed', payload: {}, jobKey: 'k:race' }
-							])
-						: adapter.enqueue.addJob('keyed', {}, { jobKey: 'k:race' })
+					? inTransaction((tx) => runPreparedJob(tx, rerunnable))
+					: mode === 'prisma8'
+						? prisma8.transaction((tx) => runPreparedJob(tx, rerunnable))
+						: batch
+							? adapter.enqueue.addJobs([
+									{ identifier: 'keyed', payload: {}, jobKey: 'k:race' }
+								])
+							: adapter.enqueue.addJob('keyed', {}, { jobKey: 'k:race' })
 			).then(
 				() => undefined,
 				(error: unknown) => error
