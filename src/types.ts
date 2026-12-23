@@ -7,7 +7,10 @@ import type {
 import type { JobProgressSnapshot, ProgressValueOf } from './progress.js'
 import type { BatchJobOptions, JobOptions } from './job-options.js'
 import type { PayloadEnvelope } from './payload.js'
-import type { EnqueueInTransactionOptions, RawQueryClient } from './prisma.js'
+import type {
+	EnqueueInTransactionOptions,
+	TransactionClient
+} from './prisma.js'
 
 export type { JobOptions, BatchJobOptions }
 export type QueueName<TQueues extends readonly AnyQueueContract[]> =
@@ -148,9 +151,9 @@ export type JobRequest<TQueues extends readonly AnyQueueContract[]> =
 export type EnqueueInTransactionFn<
 	TQueues extends readonly AnyQueueContract[]
 > = {
-	// A method keeps `tx` bivariant, so implementations typed with `PrismaRawClient` still fit.
+	// A method keeps `tx` bivariant, so implementations typed with `RawQueryClient` still fit.
 	enqueue(
-		tx: RawQueryClient,
+		tx: TransactionClient,
 		job: JobRequest<TQueues>,
 		options?: EnqueueInTransactionOptions
 	): Promise<string | null>

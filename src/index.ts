@@ -61,7 +61,9 @@ export type {
 } from './job-options.js'
 export type {
 	EnqueueInTransactionOptions,
-	RawQueryClient
+	RawQueryClient,
+	RawSqlClient,
+	TransactionClient
 } from './prisma.js'
 export {
 	createBetterWorker,
