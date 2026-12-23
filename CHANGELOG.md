@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.1.0](https://github.com/HansKristoffer/better-graphile-worker/compare/v3.0.2...v3.1.0) (2026-12-23)
+
+
+### Features
+
+* spread cron-init fan-out and batch jobs over a window ([#43](https://github.com/HansKristoffer/better-graphile-worker/issues/43)) ([08384eb](https://github.com/HansKristoffer/better-graphile-worker/commit/08384eb63575827c5e0fd662b358e205fd06654c))
+* take Prisma 8 transactions in enqueueInTransaction and runPreparedJob ([#45](https://github.com/HansKristoffer/better-graphile-worker/issues/45)) ([f6f20bd](https://github.com/HansKristoffer/better-graphile-worker/commit/f6f20bd618f8e1a55ed76ff9200680baa51dfd78))
+
 ## [3.0.2](https://github.com/HansKristoffer/better-graphile-worker/compare/v3.0.1...v3.0.2) (2026-11-28)
 
 
